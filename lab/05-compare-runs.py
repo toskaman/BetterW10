@@ -110,6 +110,11 @@ def find_best_baseline(results_dir: str, exclude_path: str) -> str | None:
             continue
         if not doc.get("all_quality_gates", False):
             continue
+        if doc.get("comparator_decision") == "REJECT":
+            continue
+        md_sibling = Path(cand).with_suffix(".md")
+        if md_sibling.exists() and "**Decision: REJECT**" in md_sibling.read_text(encoding="utf-8", errors="ignore"):
+            continue
         metrics = extract_metrics(doc)
         if not metrics:
             continue
