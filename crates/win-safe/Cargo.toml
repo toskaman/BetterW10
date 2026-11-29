@@ -1,0 +1,15 @@
+[package]
+name = "win-safe"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+mimalloc = { workspace = true }
+serde = { workspace = true }
+thiserror = { workspace = true }
+windows = { workspace = true }

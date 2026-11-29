@@ -1,0 +1,13 @@
+/target/
+**/*.rs.bk
+*.pdb
+*.profraw
+*.profdata
+*.vhdx
+*.vhd
+*.iso
+*.dmp
+*.etl
+*.evtx.tmp
+benchmarks/results/*.tmp
+.swarm/

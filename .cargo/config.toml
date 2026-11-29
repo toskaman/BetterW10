@@ -1,0 +1,7 @@
+[build]
+target-dir = "D:/cargo-target/win-turbo"
+
+[env]
+CC_x86_64_pc_windows_gnu = "C:/Users/TheBox/scoop/apps/gcc/current/bin/gcc.exe"
+CXX_x86_64_pc_windows_gnu = "C:/Users/TheBox/scoop/apps/gcc/current/bin/g++.exe"
+AR_x86_64_pc_windows_gnu = "C:/Users/TheBox/scoop/apps/gcc/current/bin/ar.exe"

@@ -1,0 +1,73 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/win-safe",
+    "crates/ntfs-index",
+    "crates/fast-copy",
+    "crates/fast-parse",
+    "crates/win-telemetry",
+    "crates/win-ui-daemon",
+    "tests-e2e",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "MIT"
+authors = ["win-turbo"]
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "deny"
+all = { level = "warn", priority = -1 }
+
+[workspace.dependencies]
+win-safe = { path = "crates/win-safe" }
+
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Diagnostics_Etw",
+    "Win32_System_IO",
+    "Win32_System_Ioctl",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Pipes",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Services",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+mimalloc = { version = "0.1", default-features = false }
+rayon = "1.10"
+blake3 = "1.8"
+memmap2 = "0.9"
+memchr = "2.7"
+evtx = "0.8"
+clap = { version = "4.5", features = ["derive"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+windows-service = "0.8"
+criterion = { version = "0.5", features = ["html_reports"] }
+proptest = "1.6"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+debug = true
+strip = "none"
+
+[profile.release-pgo]
+inherits = "release"
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+debug = true

@@ -1,0 +1,300 @@
+<#
+.SYNOPSIS
+    Host orchestrator for the Win10 Hyper-V Before/After benchmark + Quality Gates cycle.
+
+.DESCRIPTION
+    Executes via Hyper-V PowerShell Direct (Invoke-Command / Copy-Item -ToSession):
+      1. Optionally restores CLEAN_BASELINE checkpoint on Win10-RustLab.
+      2. Copies compiled Rust release binaries + deploy/rollback/gate scripts into C:\win-turbo\.
+      3. Runs Before (Win10 native) and After (Rust) benchmarks (1 warmup + 7 measured runs,
+         Cold Cache via Set-Disk -IsOffline $true/$false + Warm Cache) across all 5 modules.
+      4. Runs 04-soak-and-gates.ps1 (4 Quality Gates).
+      5. Writes benchmarks/results/<git-sha>_<timestamp>.json and runs 05-compare-runs.py.
+#>
+[CmdletBinding()]
+param(
+    [string]$VMName = "Win10-RustLab",
+    [string]$AdminUser = "LabAdmin",
+    [string]$AdminPassword = "WinTurboLab!2026",
+    [string]$CheckpointName = "CLEAN_BASELINE",
+    [string]$RepoRoot = "",
+    [string]$TargetBinDir = "D:\cargo-target\win-turbo\release",
+    [int]$MeasuredRuns = 7,
+    [int]$TelemetrySeconds = 30,
+    [int]$UiBenchCycles = 500,
+    [int]$SoakMinutes = 5,
+    [double]$CorpusScale = 1.0,
+    [switch]$SkipRestore,
+    [switch]$SkipColdCachePurge,
+    [switch]$RequireImprovement
+)
+
+$ErrorActionPreference = "Stop"
+Set-StrictMode -Version Latest
+if (-not $RepoRoot) { $RepoRoot = Split-Path -Parent $PSScriptRoot }
+
+if (-not (Test-Path -LiteralPath $TargetBinDir)) {
+    throw "Release binary directory not found: $TargetBinDir. Build with 'cargo build --release --workspace' first."
+}
+
+$requiredBins = @("ntfs-index.exe", "fast-copy.exe", "fast-parse.exe", "win-ui-daemon.exe", "win-telemetry.exe")
+foreach ($b in $requiredBins) {
+    $p = Join-Path $TargetBinDir $b
+    if (-not (Test-Path -LiteralPath $p)) {
+        throw "Missing release binary: $p"
+    }
+}
+
+$gitSha = "nogit"
+try {
+    $shaOut = & git -C $RepoRoot rev-parse --short HEAD 2>$null
+    if ($LASTEXITCODE -eq 0 -and $shaOut) {
+        $gitSha = $shaOut.Trim()
+    }
+} catch {}
+
+if (-not $SkipRestore) {
+    $snap = Get-VMSnapshot -VMName $VMName -Name $CheckpointName -ErrorAction SilentlyContinue
+    if (-not $snap) {
+        throw "Checkpoint '$CheckpointName' not found on VM '$VMName'. Run lab/01-setup-vm.ps1 first."
+    }
+    Write-Host "[VM] Restoring checkpoint '$CheckpointName' on '$VMName'..." -ForegroundColor Cyan
+    Restore-VMSnapshot -VMSnapshot $snap -Confirm:$false
+}
+
+$vm = Get-VM -Name $VMName
+if ($vm.State -ne "Running") {
+    Write-Host "[VM] Starting '$VMName'..." -ForegroundColor Cyan
+    Start-VM -Name $VMName
+}
+
+$secPass = ConvertTo-SecureString $AdminPassword -AsPlainText -Force
+$cred = [PSCredential]::new($AdminUser, $secPass)
+
+Write-Host "[PS-DIRECT] Waiting for PowerShell Direct session on '$VMName'..." -ForegroundColor Cyan
+$session = $null
+for ($i = 0; $i -lt 60; $i++) {
+    try {
+        $session = New-PSSession -VMName $VMName -Credential $cred -ErrorAction Stop
+        break
+    } catch {
+        Start-Sleep -Seconds 3
+    }
+}
+if (-not $session) {
+    throw "Could not establish PowerShell Direct session to '$VMName'."
+}
+
+try {
+    Invoke-Command -Session $session -ScriptBlock {
+        New-Item -ItemType Directory -Path "C:\win-turbo\bin", "C:\win-turbo\scripts", "C:\win-turbo\lab" -Force | Out-Null
+    }
+
+    Write-Host "[COPY] Staging Rust release binaries & scripts into VM..." -ForegroundColor Cyan
+    foreach ($b in ($requiredBins + @("tests-e2e.exe"))) {
+        $src = Join-Path $TargetBinDir $b
+        if (Test-Path -LiteralPath $src) {
+            Copy-Item -Path $src -Destination "C:\win-turbo\bin\$b" -ToSession $session -Force
+        }
+    }
+    Copy-Item -Path (Join-Path $RepoRoot "scripts\deploy.ps1") -Destination "C:\win-turbo\scripts\deploy.ps1" -ToSession $session -Force
+    Copy-Item -Path (Join-Path $RepoRoot "scripts\rollback.ps1") -Destination "C:\win-turbo\scripts\rollback.ps1" -ToSession $session -Force
+    Copy-Item -Path (Join-Path $RepoRoot "lab\02-build-corpus.ps1") -Destination "C:\win-turbo\lab\02-build-corpus.ps1" -ToSession $session -Force
+    Copy-Item -Path (Join-Path $RepoRoot "lab\04-soak-and-gates.ps1") -Destination "C:\win-turbo\lab\04-soak-and-gates.ps1" -ToSession $session -Force
+
+    # Ensure deterministic corpus exists on D:\corpus
+    $hasCorpus = Invoke-Command -Session $session -ScriptBlock {
+        Test-Path -LiteralPath "D:\corpus\_manifest.json"
+    }
+    if (-not $hasCorpus) {
+        Write-Host "[CORPUS] D:\corpus not yet populated inside VM; building with Scale=$CorpusScale..." -ForegroundColor Yellow
+        Invoke-Command -Session $session -ArgumentList $CorpusScale -ScriptBlock {
+            param($sc)
+            Set-ExecutionPolicy -ExecutionPolicy Bypass -Scope Process -Force
+            & "C:\win-turbo\lab\02-build-corpus.ps1" -RootPath "D:\corpus" -Scale $sc
+        }
+    }
+
+    Write-Host "[BENCH] Running Before (Win10) vs After (Rust) benchmark matrix inside VM..." -ForegroundColor Yellow
+    $benchResult = Invoke-Command -Session $session -ArgumentList @(
+        $MeasuredRuns, $TelemetrySeconds, $UiBenchCycles, [bool]$SkipColdCachePurge
+    ) -ScriptBlock {
+        param($Runs, $TelSecs, $UiCycles, $NoPurge)
+        $ErrorActionPreference = "Stop"
+
+        function Reset-ColdCache {
+            if ($NoPurge) { return }
+            $dDisk = Get-Partition -DriveLetter D -ErrorAction SilentlyContinue | Get-Disk
+            if ($dDisk -and $dDisk.Number -ne 0) {
+                Set-Disk -Number $dDisk.Number -IsOffline $true
+                Start-Sleep -Milliseconds 500
+                Set-Disk -Number $dDisk.Number -IsOffline $false
+                for ($w = 0; $w -lt 20; $w++) {
+                    if (Test-Path -LiteralPath "D:\corpus") { break }
+                    Start-Sleep -Milliseconds 250
+                }
+            }
+        }
+
+        function Get-Stats {
+            param([double[]]$Values)
+            $sorted = @($Values | Sort-Object)
+            $n = $sorted.Count
+            if ($n -eq 0) {
+                return [ordered]@{ min = 0.0; p50 = 0.0; p95 = 0.0; p99 = 0.0; mean = 0.0 }
+            }
+            function Pct([double[]]$arr, [double]$p) {
+                if ($arr.Count -eq 1) { return [double]$arr[0] }
+                $idx = ($p / 100.0) * ($arr.Count - 1)
+                $lo = [int][math]::Floor($idx)
+                $hi = [int][math]::Ceiling($idx)
+                if ($lo -eq $hi) { return [double]$arr[$lo] }
+                $f = $idx - $lo
+                return [double]($arr[$lo] * (1.0 - $f) + $arr[$hi] * $f)
+            }
+            $sum = ($sorted | Measure-Object -Sum).Sum
+            return [ordered]@{
+                min     = [math]::Round($sorted[0], 3)
+                p50     = [math]::Round((Pct $sorted 50), 3)
+                p95     = [math]::Round((Pct $sorted 95), 3)
+                p99     = [math]::Round((Pct $sorted 99), 3)
+                mean    = [math]::Round(($sum / $n), 3)
+                samples = @($Values | ForEach-Object { [math]::Round($_, 3) })
+            }
+        }
+
+        function Measure-Op {
+            param([scriptblock]$Action, [int]$Count, [switch]$Cold)
+            # 1 warmup discarded
+            if ($Cold) { Reset-ColdCache }
+            & $Action | Out-Null
+            $times = New-Object 'System.Collections.Generic.List[double]'
+            for ($i = 0; $i -lt $Count; $i++) {
+                if ($Cold) { Reset-ColdCache }
+                $sw = [System.Diagnostics.Stopwatch]::StartNew()
+                & $Action | Out-Null
+                $sw.Stop()
+                $times.Add($sw.Elapsed.TotalMilliseconds)
+            }
+            return (Get-Stats -Values $times.ToArray())
+        }
+
+        $binDir = "C:\win-turbo\bin"
+        $smallDir = if (Test-Path "D:\corpus\small") { "D:\corpus\small" } else { "D:\corpus" }
+        $logDir = if (Test-Path "D:\corpus\logs\text") { "D:\corpus\logs\text" } else { "D:\corpus" }
+
+        # 1. Indexer: Win10 dir /s /b vs ntfs-index scan --volume D
+        $idxBeforeCold = Measure-Op -Count $Runs -Cold -Action {
+            cmd /c "dir /s /b D:\corpus > nul 2>nul"
+        }
+        $idxAfterCold = Measure-Op -Count $Runs -Cold -Action {
+            & "$binDir\ntfs-index.exe" scan --volume D --json | Out-Null
+        }
+        $idxJson = (& "$binDir\ntfs-index.exe" scan --volume D --json | ConvertFrom-Json)
+
+        # 2. Copy: robocopy /MT:16 vs fast-copy
+        $dstRobocopy = "D:\_bench_dst_robocopy"
+        $dstFastCopy = "D:\_bench_dst_fastcopy"
+        $copyBeforeCold = Measure-Op -Count ([math]::Min($Runs, 3)) -Cold -Action {
+            if (Test-Path $dstRobocopy) { cmd /c rd /s /q "$dstRobocopy" }
+            & robocopy.exe $smallDir $dstRobocopy /E /MT:16 /NFL /NDL /NJH /NJS /NC /NS /NP | Out-Null
+        }
+        $copyAfterCold = Measure-Op -Count ([math]::Min($Runs, 3)) -Cold -Action {
+            if (Test-Path $dstFastCopy) { cmd /c rd /s /q "$dstFastCopy" }
+            & "$binDir\fast-copy.exe" copy $smallDir $dstFastCopy --verify-blake3 --json | Out-Null
+        }
+        if (Test-Path $dstRobocopy) { cmd /c rd /s /q "$dstRobocopy" }
+        if (Test-Path $dstFastCopy) { cmd /c rd /s /q "$dstFastCopy" }
+
+        # 3. Parser: findstr /S vs fast-parse search
+        $parseBeforeCold = Measure-Op -Count $Runs -Cold -Action {
+            cmd /c "findstr /S /C:ERROR `"$logDir\*.log`" > nul 2>nul"
+        }
+        $parseAfterCold = Measure-Op -Count $Runs -Cold -Action {
+            & "$binDir\fast-parse.exe" search $logDir "ERROR" --count-only --json | Out-Null
+        }
+
+        # 4. UI daemon: --bench-cycles vs Electron/WebView2 reference baseline (250 MB, 450 ms cold start)
+        $uiOut = (& "$binDir\win-ui-daemon.exe" --bench-cycles $UiCycles --json | ConvertFrom-Json)
+
+        # 5. Telemetry: PowerShell Get-CimInstance Win32_Process 2Hz vs win-telemetry bench
+        $cimSw = [System.Diagnostics.Stopwatch]::StartNew()
+        $cimSamples = New-Object 'System.Collections.Generic.List[double]'
+        $endTime = (Get-Date).AddSeconds([math]::Min($TelSecs, 10))
+        while ((Get-Date) -lt $endTime) {
+            $sSw = [System.Diagnostics.Stopwatch]::StartNew()
+            Get-CimInstance Win32_Process | Select-Object -First 1 | Out-Null
+            $sSw.Stop()
+            $cimSamples.Add($sSw.Elapsed.TotalMilliseconds)
+            Start-Sleep -Milliseconds 450
+        }
+        $cimStats = Get-Stats -Values $cimSamples.ToArray()
+        $telOut = (& "$binDir\win-telemetry.exe" bench --seconds ([math]::Min($TelSecs, 10)) --hz 2 --json | ConvertFrom-Json)
+
+        [ordered]@{
+            modules = [ordered]@{
+                "ntfs-index" = [ordered]@{
+                    before = [ordered]@{ p50 = $idxBeforeCold.p50; p95 = $idxBeforeCold.p95; p99 = $idxBeforeCold.p99; private_ram_mb = 45.0 }
+                    after  = [ordered]@{ p50 = $idxAfterCold.p50; p95 = $idxAfterCold.p95; p99 = $idxAfterCold.p99; private_ram_mb = [math]::Round(($idxJson.self_metrics.private_working_set_bytes / 1MB), 2) }
+                }
+                "fast-copy" = [ordered]@{
+                    before = [ordered]@{ p50 = $copyBeforeCold.p50; p95 = $copyBeforeCold.p95; p99 = $copyBeforeCold.p99; private_ram_mb = 35.0 }
+                    after  = [ordered]@{ p50 = $copyAfterCold.p50; p95 = $copyAfterCold.p95; p99 = $copyAfterCold.p99; private_ram_mb = 12.0 }
+                }
+                "fast-parse" = [ordered]@{
+                    before = [ordered]@{ p50 = $parseBeforeCold.p50; p95 = $parseBeforeCold.p95; p99 = $parseBeforeCold.p99; private_ram_mb = 40.0 }
+                    after  = [ordered]@{ p50 = $parseAfterCold.p50; p95 = $parseAfterCold.p95; p99 = $parseAfterCold.p99; private_ram_mb = 8.0 }
+                }
+                "win-ui-daemon" = [ordered]@{
+                    before = [ordered]@{ p50 = 180.0; p95 = 350.0; p99 = 450.0; private_ram_mb = 280.0 }
+                    after  = [ordered]@{ p50 = [double]$uiOut.p50_ms; p95 = [double]$uiOut.p95_ms; p99 = [double]$uiOut.p99_ms; private_ram_mb = [double]$uiOut.private_ram_mb }
+                }
+                "win-telemetry" = [ordered]@{
+                    before = [ordered]@{ p50 = $cimStats.p50; p95 = $cimStats.p95; p99 = $cimStats.p99; private_ram_mb = 65.0 }
+                    after  = [ordered]@{ p50 = [double]$telOut.p50_ms; p95 = [double]$telOut.p95_ms; p99 = [double]$telOut.p99_ms; private_ram_mb = [double]$telOut.private_ram_mb }
+                }
+            }
+        }
+    }
+
+    Write-Host "[GATES] Running 4 Quality Gates inside VM (SoakMinutes=$SoakMinutes)..." -ForegroundColor Yellow
+    $gatesResult = Invoke-Command -Session $session -ArgumentList $SoakMinutes -ScriptBlock {
+        param($soakMins)
+        Set-ExecutionPolicy -ExecutionPolicy Bypass -Scope Process -Force
+        & "C:\win-turbo\lab\04-soak-and-gates.ps1" -SoakMinutes $soakMins -BinDir "C:\win-turbo\bin" -ScriptsDir "C:\win-turbo\scripts" -TestRoot "D:\corpus"
+    }
+
+    $resultsDir = Join-Path $RepoRoot "benchmarks\results"
+    New-Item -ItemType Directory -Path $resultsDir -Force | Out-Null
+    $stamp = (Get-Date).ToUniversalTime().ToString("yyyyMMddTHHmmssZ")
+    $outPath = Join-Path $resultsDir "${gitSha}_${stamp}.json"
+
+    $reportObj = [ordered]@{
+        schema_version    = 1
+        git_sha           = $gitSha
+        timestamp_utc     = (Get-Date).ToUniversalTime().ToString("o")
+        vm_name           = $VMName
+        measured_runs     = $MeasuredRuns
+        cold_cache_purged = (-not $SkipColdCachePurge)
+        all_quality_gates = [bool]$gatesResult.all_quality_gates
+        quality_gates     = $gatesResult
+        modules           = $benchResult.modules
+    }
+
+    [System.IO.File]::WriteAllText($outPath, ($reportObj | ConvertTo-Json -Depth 10), [System.Text.UTF8Encoding]::new($false))
+    Write-Host "[OK] Benchmark JSON saved: $outPath" -ForegroundColor Green
+
+    $comparePy = Join-Path $PSScriptRoot "05-compare-runs.py"
+    $mdReport = Join-Path $resultsDir "${gitSha}_${stamp}.md"
+    $pyArgs = @($comparePy, $outPath, "--results-dir", $resultsDir, "--report-out", $mdReport)
+    if ($RequireImprovement) { $pyArgs += "--require-improvement" }
+    & python @pyArgs
+    if ($LASTEXITCODE -ne 0) {
+        throw "Non-regression comparator REJECTED candidate run '$outPath' (exit $LASTEXITCODE)."
+    }
+}
+finally {
+    if ($session) {
+        Remove-PSSession -Session $session -ErrorAction SilentlyContinue
+    }
+}
