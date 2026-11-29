@@ -180,44 +180,59 @@ try {
         }
 
         $binDir = "C:\win-turbo\bin"
-        $smallDir = if (Test-Path "D:\corpus\small") { "D:\corpus\small" } else { "D:\corpus" }
+        $copyDir = if (Test-Path "D:\corpus\medium") { "D:\corpus\medium" } elseif (Test-Path "D:\corpus\small") { "D:\corpus\small" } else { "D:\corpus" }
         $logDir = if (Test-Path "D:\corpus\logs\text") { "D:\corpus\logs\text" } else { "D:\corpus" }
 
         # 1. Indexer: Win10 dir /s /b vs ntfs-index scan --volume D
+        Write-Host "  [BENCH 1/5] ntfs-index vs dir /s /b ..." -ForegroundColor Gray
         $idxBeforeCold = Measure-Op -Count $Runs -Cold -Action {
             cmd /c "dir /s /b D:\corpus > nul 2>nul"
         }
         $idxAfterCold = Measure-Op -Count $Runs -Cold -Action {
             & "$binDir\ntfs-index.exe" scan --volume D --json | Out-Null
         }
+        $idxAfterWarm = Measure-Op -Count $Runs -Action {
+            & "$binDir\ntfs-index.exe" scan --volume D --json | Out-Null
+        }
         $idxJson = (& "$binDir\ntfs-index.exe" scan --volume D --json | ConvertFrom-Json)
 
         # 2. Copy: robocopy /MT:16 vs fast-copy
+        Write-Host "  [BENCH 2/5] fast-copy vs robocopy /MT:16 ($copyDir) ..." -ForegroundColor Gray
         $dstRobocopy = "D:\_bench_dst_robocopy"
         $dstFastCopy = "D:\_bench_dst_fastcopy"
-        $copyBeforeCold = Measure-Op -Count ([math]::Min($Runs, 3)) -Cold -Action {
+        $copyRuns = [math]::Min($Runs, 3)
+        $copyBeforeCold = Measure-Op -Count $copyRuns -Cold -Action {
             if (Test-Path $dstRobocopy) { cmd /c rd /s /q "$dstRobocopy" }
-            & robocopy.exe $smallDir $dstRobocopy /E /MT:16 /NFL /NDL /NJH /NJS /NC /NS /NP | Out-Null
+            & robocopy.exe $copyDir $dstRobocopy /E /MT:16 /NFL /NDL /NJH /NJS /NC /NS /NP | Out-Null
         }
-        $copyAfterCold = Measure-Op -Count ([math]::Min($Runs, 3)) -Cold -Action {
+        $copyAfterCold = Measure-Op -Count $copyRuns -Cold -Action {
             if (Test-Path $dstFastCopy) { cmd /c rd /s /q "$dstFastCopy" }
-            & "$binDir\fast-copy.exe" copy $smallDir $dstFastCopy --verify-blake3 --json | Out-Null
+            & "$binDir\fast-copy.exe" copy $copyDir $dstFastCopy --verify-blake3 --json | Out-Null
         }
+        if (Test-Path $dstFastCopy) { cmd /c rd /s /q "$dstFastCopy" }
+        $copyJson = (& "$binDir\fast-copy.exe" copy $copyDir $dstFastCopy --verify-blake3 --json | ConvertFrom-Json)
         if (Test-Path $dstRobocopy) { cmd /c rd /s /q "$dstRobocopy" }
         if (Test-Path $dstFastCopy) { cmd /c rd /s /q "$dstFastCopy" }
 
         # 3. Parser: findstr /S vs fast-parse search
+        Write-Host "  [BENCH 3/5] fast-parse vs findstr /S ..." -ForegroundColor Gray
         $parseBeforeCold = Measure-Op -Count $Runs -Cold -Action {
             cmd /c "findstr /S /C:ERROR `"$logDir\*.log`" > nul 2>nul"
         }
         $parseAfterCold = Measure-Op -Count $Runs -Cold -Action {
             & "$binDir\fast-parse.exe" search $logDir "ERROR" --count-only --json | Out-Null
         }
+        $parseAfterWarm = Measure-Op -Count $Runs -Action {
+            & "$binDir\fast-parse.exe" search $logDir "ERROR" --count-only --json | Out-Null
+        }
+        $parseJson = (& "$binDir\fast-parse.exe" search $logDir "ERROR" --count-only --json | ConvertFrom-Json)
 
         # 4. UI daemon: --bench-cycles vs Electron/WebView2 reference baseline (250 MB, 450 ms cold start)
+        Write-Host "  [BENCH 4/5] win-ui-daemon ($UiCycles cycles) ..." -ForegroundColor Gray
         $uiOut = (& "$binDir\win-ui-daemon.exe" --bench-cycles $UiCycles --json | ConvertFrom-Json)
 
         # 5. Telemetry: PowerShell Get-CimInstance Win32_Process 2Hz vs win-telemetry bench
+        Write-Host "  [BENCH 5/5] win-telemetry vs Get-CimInstance ..." -ForegroundColor Gray
         $cimSw = [System.Diagnostics.Stopwatch]::StartNew()
         $cimSamples = New-Object 'System.Collections.Generic.List[double]'
         $endTime = (Get-Date).AddSeconds([math]::Min($TelSecs, 10))
@@ -235,15 +250,15 @@ try {
             modules = [ordered]@{
                 "ntfs-index" = [ordered]@{
                     before = [ordered]@{ p50 = $idxBeforeCold.p50; p95 = $idxBeforeCold.p95; p99 = $idxBeforeCold.p99; private_ram_mb = 45.0 }
-                    after  = [ordered]@{ p50 = $idxAfterCold.p50; p95 = $idxAfterCold.p95; p99 = $idxAfterCold.p99; private_ram_mb = [math]::Round(($idxJson.self_metrics.private_working_set_bytes / 1MB), 2) }
+                    after  = [ordered]@{ p50 = $idxAfterCold.p50; p95 = $idxAfterCold.p95; p99 = $idxAfterCold.p99; warm_p50 = $idxAfterWarm.p50; warm_p95 = $idxAfterWarm.p95; private_ram_mb = [math]::Round(($idxJson.self_metrics.private_working_set_bytes / 1MB), 2) }
                 }
                 "fast-copy" = [ordered]@{
                     before = [ordered]@{ p50 = $copyBeforeCold.p50; p95 = $copyBeforeCold.p95; p99 = $copyBeforeCold.p99; private_ram_mb = 35.0 }
-                    after  = [ordered]@{ p50 = $copyAfterCold.p50; p95 = $copyAfterCold.p95; p99 = $copyAfterCold.p99; private_ram_mb = 12.0 }
+                    after  = [ordered]@{ p50 = $copyAfterCold.p50; p95 = $copyAfterCold.p95; p99 = $copyAfterCold.p99; private_ram_mb = [math]::Round(($copyJson.self_metrics.private_working_set_bytes / 1MB), 2) }
                 }
                 "fast-parse" = [ordered]@{
                     before = [ordered]@{ p50 = $parseBeforeCold.p50; p95 = $parseBeforeCold.p95; p99 = $parseBeforeCold.p99; private_ram_mb = 40.0 }
-                    after  = [ordered]@{ p50 = $parseAfterCold.p50; p95 = $parseAfterCold.p95; p99 = $parseAfterCold.p99; private_ram_mb = 8.0 }
+                    after  = [ordered]@{ p50 = $parseAfterCold.p50; p95 = $parseAfterCold.p95; p99 = $parseAfterCold.p99; warm_p50 = $parseAfterWarm.p50; warm_p95 = $parseAfterWarm.p95; private_ram_mb = [math]::Round(($parseJson.self_metrics.private_working_set_bytes / 1MB), 2) }
                 }
                 "win-ui-daemon" = [ordered]@{
                     before = [ordered]@{ p50 = 180.0; p95 = 350.0; p99 = 450.0; private_ram_mb = 280.0 }
