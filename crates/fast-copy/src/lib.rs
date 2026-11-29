@@ -1,10 +1,12 @@
 #![cfg(windows)]
 
 use std::alloc::{alloc, dealloc, Layout};
+use std::collections::BTreeMap;
 use std::ffi::c_void;
-use std::fs::{self, File};
+use std::fs::{self, OpenOptions};
 use std::io::Read;
 use std::mem::{size_of, zeroed};
+use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::ptr::{self, NonNull};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -27,7 +29,7 @@ use windows::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_TEMPORARY, FILE_END_OF_FILE_INFO, FILE_FLAGS_AND_ATTRIBUTES,
     FILE_FLAG_NO_BUFFERING, FILE_FLAG_OVERLAPPED, FILE_FLAG_SEQUENTIAL_SCAN, FILE_SHARE_DELETE,
     FILE_SHARE_READ, FILE_SHARE_WRITE, INVALID_FILE_ATTRIBUTES, MOVEFILE_REPLACE_EXISTING,
-    MOVEFILE_WRITE_THROUGH, OPEN_EXISTING,
+    OPEN_EXISTING,
 };
 use windows::Win32::System::Ioctl::IOCTL_STORAGE_QUERY_PROPERTY;
 use windows::Win32::System::Threading::INFINITE;
@@ -212,7 +214,7 @@ pub fn detect_storage_profile(path: &Path) -> StorageProfile {
         StorageKind::Nvme => (logical_cpus.clamp(4, 16), 64),
         StorageKind::Ssd => (logical_cpus.clamp(4, 12), 32),
         StorageKind::Hdd => (2, 4),
-        StorageKind::Unknown => (logical_cpus.clamp(2, 8), 16),
+        StorageKind::Unknown => (logical_cpus.clamp(2, 3), 8),
     };
 
     StorageProfile {
@@ -621,6 +623,16 @@ pub fn copy_file_iocp(
     queue_depth: usize,
     verify_blake3: bool,
 ) -> CopyResult<(u64, bool)> {
+    copy_file_with_threshold(src, dst, queue_depth, verify_blake3, NO_BUFFERING_THRESHOLD)
+}
+
+fn copy_file_with_threshold(
+    src: &Path,
+    dst: &Path,
+    queue_depth: usize,
+    verify_blake3: bool,
+    no_buffering_threshold: u64,
+) -> CopyResult<(u64, bool)> {
     let src_ext = to_extended_path(src)?;
     let dst_ext = to_extended_path(dst)?;
     let tmp_ext = temp_path_for(&dst_ext);
@@ -671,9 +683,13 @@ pub fn copy_file_iocp(
         (size_i64.max(0) as u64, c_ft, a_ft, w_ft)
     };
 
-    let use_no_buffering = file_size >= NO_BUFFERING_THRESHOLD;
+    let use_no_buffering = file_size >= no_buffering_threshold;
+    let mut in_flight_src_hash: Option<blake3::Hash> = None;
 
     if file_size == 0 {
+        if verify_blake3 {
+            in_flight_src_hash = Some(blake3::Hasher::new().finalize());
+        }
         // SAFETY: Crée un fichier temporaire vide avant renommage atomique.
         let raw_tmp = unsafe {
             CreateFileW(
@@ -747,17 +763,21 @@ pub fn copy_file_iocp(
             file_size
         };
 
-        if let Err(err) = run_iocp_transfer(
+        match run_iocp_transfer(
             &src_handle,
             &tmp_handle,
             file_size,
             prealloc_size,
             queue_depth,
             use_no_buffering,
+            verify_blake3,
         ) {
-            drop(tmp_handle);
-            let _ = fs::remove_file(&tmp_ext);
-            return Err(err);
+            Ok(h) => in_flight_src_hash = h,
+            Err(err) => {
+                drop(tmp_handle);
+                let _ = fs::remove_file(&tmp_ext);
+                return Err(err);
+            }
         }
 
         if use_no_buffering && prealloc_size != file_size {
@@ -798,7 +818,7 @@ pub fn copy_file_iocp(
         MoveFileExW(
             PCWSTR(tmp_wide.as_ptr()),
             PCWSTR(dst_wide.as_ptr()),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            MOVEFILE_REPLACE_EXISTING,
         )
     } {
         let _ = fs::remove_file(&tmp_ext);
@@ -819,7 +839,10 @@ pub fn copy_file_iocp(
     }
 
     if verify_blake3 {
-        let src_hash = hash_file_blake3(&src_ext)?;
+        let src_hash = match in_flight_src_hash {
+            Some(h) => h,
+            None => hash_file_blake3(&src_ext)?,
+        };
         let dst_hash = hash_file_blake3(&dst_ext)?;
         if src_hash != dst_hash {
             return Err(CopyError::HashMismatch {
@@ -840,7 +863,8 @@ fn run_iocp_transfer(
     prealloc_size: u64,
     queue_depth: usize,
     use_no_buffering: bool,
-) -> CopyResult<()> {
+    compute_src_hash: bool,
+) -> CopyResult<Option<blake3::Hash>> {
     set_end_of_file(tmp_handle, prealloc_size)?;
 
     // SAFETY: Création d'un nouveau port de complétion IOCP.
@@ -868,6 +892,13 @@ fn run_iocp_transfer(
 
     let mut next_offset: u64 = 0;
     let mut in_flight: usize = 0;
+    let mut hasher = if compute_src_hash {
+        Some(blake3::Hasher::new())
+    } else {
+        None
+    };
+    let mut next_hash_offset: u64 = 0;
+    let mut pending_hash_chunks: BTreeMap<u64, Vec<u8>> = BTreeMap::new();
 
     for idx in 0..pool.len() {
         if next_offset >= file_size {
@@ -931,6 +962,23 @@ fn run_iocp_transfer(
                 let expected = unsafe { (*slot_ptr).valid_bytes };
                 let valid = (transferred as usize).min(expected);
                 if valid > 0 {
+                    if let Some(ref mut h) = hasher {
+                        // SAFETY: Le slot vient de compléter sa lecture et n'est pas encore soumis en écriture.
+                        let (chunk_off, slice) = unsafe {
+                            let s = &*slot_ptr;
+                            (s.file_offset, &s.buf.as_slice()[..valid])
+                        };
+                        if chunk_off == next_hash_offset {
+                            h.update(slice);
+                            next_hash_offset = next_hash_offset.saturating_add(valid as u64);
+                            while let Some(buf) = pending_hash_chunks.remove(&next_hash_offset) {
+                                next_hash_offset = next_hash_offset.saturating_add(buf.len() as u64);
+                                h.update(&buf);
+                            }
+                        } else if chunk_off > next_hash_offset {
+                            pending_hash_chunks.insert(chunk_off, slice.to_vec());
+                        }
+                    }
                     if let Err(err) =
                         // SAFETY: Le slot est inactif et contient `valid` octets lus.
                         unsafe { submit_write(tmp_handle, slot_ptr, valid, use_no_buffering) }
@@ -966,7 +1014,22 @@ fn run_iocp_transfer(
         }
     }
 
-    Ok(())
+    let final_hash = match hasher {
+        Some(mut h) => {
+            while let Some(buf) = pending_hash_chunks.remove(&next_hash_offset) {
+                next_hash_offset = next_hash_offset.saturating_add(buf.len() as u64);
+                h.update(&buf);
+            }
+            if next_hash_offset == file_size && pending_hash_chunks.is_empty() {
+                Some(h.finalize())
+            } else {
+                None
+            }
+        }
+        None => None,
+    };
+
+    Ok(final_hash)
 }
 
 pub fn copy_path(src: &Path, dst: &Path, cfg: &CopyConfig) -> CopyResult<CopyReport> {
@@ -988,8 +1051,20 @@ pub fn copy_path(src: &Path, dst: &Path, cfg: &CopyConfig) -> CopyResult<CopyRep
     let bytes_copied = AtomicU64::new(0);
     let no_buffering_files = AtomicU64::new(0);
 
+    let no_buffering_threshold = match profile.kind {
+        StorageKind::Nvme => NO_BUFFERING_THRESHOLD,
+        StorageKind::Ssd => 16 * 1024 * 1024,
+        StorageKind::Hdd | StorageKind::Unknown => 64 * 1024 * 1024,
+    };
+
     if meta.is_file() {
-        let (bytes, nb) = copy_file_iocp(src, dst, queue_depth, cfg.verify_blake3)?;
+        let (bytes, nb) = copy_file_with_threshold(
+            src,
+            dst,
+            queue_depth,
+            cfg.verify_blake3,
+            no_buffering_threshold,
+        )?;
         files_copied.store(1, Ordering::Relaxed);
         bytes_copied.store(bytes, Ordering::Relaxed);
         if nb {
@@ -1020,7 +1095,13 @@ pub fn copy_path(src: &Path, dst: &Path, cfg: &CopyConfig) -> CopyResult<CopyRep
 
         pool.install(|| -> CopyResult<()> {
             work_items.par_iter().try_for_each(|(s, d)| -> CopyResult<()> {
-                let (bytes, nb) = copy_file_iocp(s, d, per_file_qd, cfg.verify_blake3)?;
+                let (bytes, nb) = copy_file_with_threshold(
+                    s,
+                    d,
+                    per_file_qd,
+                    cfg.verify_blake3,
+                    no_buffering_threshold,
+                )?;
                 files_copied.fetch_add(1, Ordering::Relaxed);
                 bytes_copied.fetch_add(bytes, Ordering::Relaxed);
                 if nb {
@@ -1106,10 +1187,16 @@ fn collect_tree(
 
 pub fn hash_file_blake3(path: &Path) -> CopyResult<blake3::Hash> {
     let ext = to_extended_path(path)?;
-    let mut file = File::open(&ext).map_err(|source| CopyError::Io {
-        path: ext.display().to_string(),
-        source,
-    })?;
+    let full_share = FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0 | FILE_SHARE_DELETE.0;
+    let mut file = OpenOptions::new()
+        .read(true)
+        .share_mode(full_share)
+        .custom_flags(FILE_FLAG_SEQUENTIAL_SCAN.0)
+        .open(&ext)
+        .map_err(|source| CopyError::Io {
+            path: ext.display().to_string(),
+            source,
+        })?;
 
     let mut hasher = blake3::Hasher::new();
     let mut buf = vec![0u8; HASH_BUFFER_BYTES];
@@ -1269,6 +1356,7 @@ fn cleanup_dir_recursive(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs::File;
     use std::io::Write;
     use std::sync::atomic::AtomicUsize;
 
