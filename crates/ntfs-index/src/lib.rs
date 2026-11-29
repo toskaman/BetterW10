@@ -280,19 +280,11 @@ impl NtfsIndex {
         let offset = self.names_pool.len() as u32;
         self.names_pool.push_str(name);
 
-        if name.is_ascii() {
-            let start = self.names_lower_pool.len();
-            self.names_lower_pool.push_str(name);
-            // SAFETY: Tous les octets ajoutés sont ASCII valide; la mise en minuscule ASCII préserve l'UTF-8.
-            let slice = unsafe { self.names_lower_pool.as_bytes_mut() };
-            slice[start..].make_ascii_lowercase();
-        } else {
-            let mut ascii_lowered = name.as_bytes().to_vec();
-            ascii_lowered.make_ascii_lowercase();
-            // SAFETY: `name` est UTF-8 valide et `make_ascii_lowercase` ne modifie que les octets 0x41..=0x5A.
-            let s = unsafe { std::str::from_utf8_unchecked(&ascii_lowered) };
-            self.names_lower_pool.push_str(s);
-        }
+        let start = self.names_lower_pool.len();
+        self.names_lower_pool.push_str(name);
+        // SAFETY: `make_ascii_lowercase` ne modifie que les octets ASCII `0x41..=0x5A`, ce qui préserve toujours UTF-8.
+        let slice = unsafe { self.names_lower_pool.as_bytes_mut() };
+        slice[start..].make_ascii_lowercase();
 
         (offset, name.len() as u16)
     }
@@ -504,13 +496,15 @@ fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
 // Parseur sûr (zéro unsafe) de buffers FSCTL_ENUM_USN_DATA / FSCTL_READ_USN_JOURNAL
 // ============================================================================
 
-/// Décode un tampon retourné par `FSCTL_ENUM_USN_DATA` ou `FSCTL_READ_USN_JOURNAL`.
-pub fn parse_usn_buffer(buf: &[u8]) -> Option<(u64, Vec<ParsedUsnRecord>)> {
+/// Parcourt sans allocations heap par entrée un tampon retourné par `FSCTL_ENUM_USN_DATA` / `FSCTL_READ_USN_JOURNAL`.
+pub fn for_each_usn_record<F>(buf: &[u8], name_scratch: &mut String, mut on_record: F) -> Option<u64>
+where
+    F: FnMut(u64, u64, i64, u32, u32, &str),
+{
     if buf.len() < 8 {
         return None;
     }
     let cursor = u64::from_le_bytes(buf[0..8].try_into().ok()?);
-    let mut records = Vec::new();
     let mut offset = 8usize;
 
     while offset + 8 <= buf.len() {
@@ -534,24 +528,36 @@ pub fn parse_usn_buffer(buf: &[u8]) -> Option<(u64, Vec<ParsedUsnRecord>)> {
                 && name_off.saturating_add(name_len) <= slice.len()
             {
                 let raw_name = &slice[name_off..name_off + name_len];
-                let mut utf16 = Vec::with_capacity(name_len / 2);
-                for chunk in raw_name.chunks_exact(2) {
-                    utf16.push(u16::from_le_bytes([chunk[0], chunk[1]]));
+                name_scratch.clear();
+                let utf16_iter = raw_name
+                    .chunks_exact(2)
+                    .map(|chunk| u16::from_le_bytes([chunk[0], chunk[1]]));
+                for ch_res in std::char::decode_utf16(utf16_iter) {
+                    name_scratch.push(ch_res.unwrap_or(std::char::REPLACEMENT_CHARACTER));
                 }
-                let name = String::from_utf16_lossy(&utf16);
-                records.push(ParsedUsnRecord {
-                    frn,
-                    parent_frn,
-                    usn,
-                    reason,
-                    attributes,
-                    name,
-                });
+                on_record(frn, parent_frn, usn, reason, attributes, name_scratch.as_str());
             }
         }
         offset += rec_len;
     }
 
+    Some(cursor)
+}
+
+/// Décode un tampon retourné par `FSCTL_ENUM_USN_DATA` ou `FSCTL_READ_USN_JOURNAL`.
+pub fn parse_usn_buffer(buf: &[u8]) -> Option<(u64, Vec<ParsedUsnRecord>)> {
+    let mut records = Vec::new();
+    let mut name_scratch = String::with_capacity(128);
+    let cursor = for_each_usn_record(buf, &mut name_scratch, |frn, parent_frn, usn, reason, attributes, name| {
+        records.push(ParsedUsnRecord {
+            frn,
+            parent_frn,
+            usn,
+            reason,
+            attributes,
+            name: name.to_string(),
+        });
+    })?;
     Some((cursor, records))
 }
 
@@ -717,6 +723,7 @@ pub fn build_initial_index(volume_letter: char) -> IndexResult<(OwnedHandle, Ntf
 
     let mut aligned_buf = vec![0u64; ENUM_BUFFER_BYTES / size_of::<u64>()];
     let out_bytes_len = (aligned_buf.len() * size_of::<u64>()) as u32;
+    let mut name_scratch = String::with_capacity(256);
 
     loop {
         let mut bytes_returned: u32 = 0;
@@ -750,13 +757,13 @@ pub fn build_initial_index(volume_letter: char) -> IndexResult<(OwnedHandle, Ntf
         let byte_slice =
             unsafe { std::slice::from_raw_parts(aligned_buf.as_ptr().cast::<u8>(), len) };
 
-        let Some((next_start_frn, records)) = parse_usn_buffer(byte_slice) else {
+        let Some(next_start_frn) =
+            for_each_usn_record(byte_slice, &mut name_scratch, |frn, parent_frn, _usn, _reason, attributes, name| {
+                index.upsert(frn, parent_frn, name, attributes);
+            })
+        else {
             break;
         };
-
-        for rec in &records {
-            index.upsert(rec.frn, rec.parent_frn, &rec.name, rec.attributes);
-        }
 
         if next_start_frn == enum_data.StartFileReferenceNumber {
             break;
