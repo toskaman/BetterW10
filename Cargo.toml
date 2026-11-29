@@ -7,6 +7,12 @@ members = [
     "crates/fast-parse",
     "crates/win-telemetry",
     "crates/win-ui-daemon",
+    "crates/win-scheduler",
+    "crates/win-mem",
+    "crates/win-cleaner",
+    "crates/win-compress",
+    "crates/win-shell-audit",
+    "crates/win-dns",
     "tests-e2e",
 ]
 
@@ -49,6 +55,13 @@ rayon = "1.10"
 blake3 = "1.8"
 memmap2 = "0.9"
 memchr = "2.7"
+aho-corasick = "1.1"
+regex = "1.11"
+rustc-hash = "2.1"
+flate2 = "1.0"
+lz4_flex = "0.11"
+zstd = "0.13"
+zip = { version = "2.2", default-features = false, features = ["deflate"] }
 evtx = "0.8"
 clap = { version = "4.5", features = ["derive"] }
 serde = { version = "1.0", features = ["derive"] }

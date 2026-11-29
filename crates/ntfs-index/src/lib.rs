@@ -1,26 +1,32 @@
 #![cfg(windows)]
 
-use std::collections::HashMap;
+use std::collections::BinaryHeap;
 use std::ffi::c_void;
+use std::fs::{File, OpenOptions};
+use std::io::{BufWriter, Write};
 use std::mem::{size_of, zeroed};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use memchr::memmem;
+use memmap2::Mmap;
+use rustc_hash::{FxBuildHasher, FxHashMap};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use win_safe::{to_wide_null, OwnedHandle, WinError};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{
-    ERROR_BROKEN_PIPE, ERROR_HANDLE_EOF, ERROR_JOURNAL_NOT_ACTIVE, ERROR_NO_DATA,
-    ERROR_PIPE_CONNECTED, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, WIN32_ERROR,
+    ERROR_BROKEN_PIPE, ERROR_HANDLE_EOF, ERROR_JOURNAL_ENTRY_DELETED, ERROR_JOURNAL_NOT_ACTIVE,
+    ERROR_NO_DATA, ERROR_PIPE_CONNECTED, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
+    WIN32_ERROR,
 };
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, FlushFileBuffers, GetFileInformationByHandle, ReadFile, WriteFile,
+    CreateFileW, FlushFileBuffers, GetFileInformationByHandle, MoveFileExW, ReadFile, WriteFile,
     BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_FLAGS_AND_ATTRIBUTES,
     FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
+    MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
 };
 use windows::Win32::System::Ioctl::{
     CREATE_USN_JOURNAL_DATA, FSCTL_CREATE_USN_JOURNAL, FSCTL_ENUM_USN_DATA,
@@ -43,6 +49,49 @@ const MAX_PATH_DEPTH: usize = 256;
 const PIPE_IO_BUF_BYTES: u32 = 64 * 1024;
 const MAX_PIPE_REQUEST_BYTES: usize = 64 * 1024;
 
+const SNAPSHOT_MAGIC: [u8; 8] = *b"WTNIDX01";
+const SNAPSHOT_VERSION: u32 = 1;
+const SNAPSHOT_HEADER_BYTES: usize = 128;
+const SNAPSHOT_HASH_OFFSET: usize = 96;
+const SNAPSHOT_FLAG_HAS_LOWER_POOL: u8 = 0x01;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+struct SnapshotHeader {
+    magic: [u8; 8],
+    version: u32,
+    volume_char: u8,
+    flags: u8,
+    _pad0: [u8; 2],
+    volume_serial: u32,
+    _pad1: u32,
+    root_frn: u64,
+    journal_id: u64,
+    next_usn: i64,
+    record_count: u64,
+    names_pool_len: u64,
+    names_lower_pool_len: u64,
+    records_offset: u64,
+    names_offset: u64,
+    names_lower_offset: u64,
+    blake3_hash: [u8; 32],
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+struct SnapshotRecord {
+    frn: u64,
+    parent_frn: u64,
+    name_offset: u32,
+    attributes: u32,
+    name_len: u16,
+    _pad: [u8; 6],
+}
+
+const _: () = assert!(cfg!(target_endian = "little"));
+const _: () = assert!(size_of::<SnapshotHeader>() == SNAPSHOT_HEADER_BYTES);
+const _: () = assert!(size_of::<SnapshotRecord>() == 32);
+
 /// Erreurs de l'indexeur NTFS et du serveur Named Pipe.
 #[derive(Debug, Error)]
 pub enum IndexError {
@@ -60,6 +109,23 @@ pub enum IndexError {
 
     #[error("Pipe protocol error: {0}")]
     Protocol(String),
+
+    #[error("USN journal entry deleted (full resync required)")]
+    JournalEntryDeleted,
+}
+
+impl IndexError {
+    /// Indique si l'erreur signale un journal USN tronqué, recréé ou désynchronisé nécessitant un rescan complet.
+    pub fn is_journal_desync(&self) -> bool {
+        match self {
+            Self::JournalEntryDeleted => true,
+            Self::Win(win_err) => matches!(
+                win_err.win32_code(),
+                Some(c) if c == ERROR_JOURNAL_ENTRY_DELETED.0 || c == ERROR_JOURNAL_NOT_ACTIVE.0
+            ),
+            _ => false,
+        }
+    }
 }
 
 pub type IndexResult<T> = Result<T, IndexError>;
@@ -148,6 +214,7 @@ pub enum PipeResponse {
 #[derive(Debug)]
 pub struct NtfsIndex {
     volume_root: String,
+    volume_serial: u32,
     root_frn: u64,
     journal_id: u64,
     next_usn: i64,
@@ -164,7 +231,7 @@ pub struct NtfsIndex {
     names_pool: String,
     names_lower_pool: String,
 
-    frn_to_slot: HashMap<u64, u32>,
+    frn_to_slot: FxHashMap<u64, u32>,
     free_slots: Vec<u32>,
 }
 
@@ -174,6 +241,7 @@ impl NtfsIndex {
         let upper = volume_letter.to_ascii_uppercase();
         Self {
             volume_root: format!("{upper}:\\"),
+            volume_serial: 0,
             root_frn,
             journal_id: 0,
             next_usn: 0,
@@ -187,7 +255,7 @@ impl NtfsIndex {
             alive: Vec::with_capacity(capacity),
             names_pool: String::with_capacity(capacity.saturating_mul(24)),
             names_lower_pool: String::with_capacity(capacity.saturating_mul(24)),
-            frn_to_slot: HashMap::with_capacity(capacity),
+            frn_to_slot: FxHashMap::with_capacity_and_hasher(capacity, FxBuildHasher),
             free_slots: Vec::new(),
         }
     }
@@ -350,14 +418,23 @@ impl NtfsIndex {
         None
     }
 
-    /// Recherche par sous-chaîne insensible à la casse (chemin SIMD `memchr::memmem` pour l'ASCII).
+    /// Recherche par sous-chaîne insensible à la casse (chemin SIMD `memchr::memmem` pour l'ASCII),
+    /// classée par pertinence (correspondance exacte > préfixe > sous-chaîne).
     pub fn query(&self, pattern: &str, limit: usize) -> Vec<QueryHit> {
+        self.query_ranked(pattern, limit)
+            .into_iter()
+            .map(|(_, hit)| hit)
+            .collect()
+    }
+
+    /// Recherche classée retournant `(rank_key, QueryHit)` pour fusion multi-volumes sans sur-allocation.
+    pub fn query_ranked(&self, pattern: &str, limit: usize) -> Vec<(u64, QueryHit)> {
         if limit == 0 {
             return Vec::new();
         }
-        let mut hits = Vec::with_capacity(limit.min(256));
 
         if pattern.is_empty() {
+            let mut hits = Vec::with_capacity(limit.min(256));
             for idx in 0..self.frns.len() {
                 if !self.alive[idx] {
                     continue;
@@ -365,12 +442,15 @@ impl NtfsIndex {
                 let frn = self.frns[idx];
                 if let Some(path) = self.resolve_path(frn) {
                     let attrs = self.attributes[idx];
-                    hits.push(QueryHit {
-                        frn,
-                        path,
-                        is_dir: (attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0,
-                        attributes: attrs,
-                    });
+                    hits.push((
+                        0u64,
+                        QueryHit {
+                            frn,
+                            path,
+                            is_dir: (attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0,
+                            attributes: attrs,
+                        },
+                    ));
                     if hits.len() >= limit {
                         break;
                     }
@@ -379,6 +459,9 @@ impl NtfsIndex {
             return hits;
         }
 
+        let candidate_cap = limit.saturating_add(16).max(limit);
+        let mut heap: BinaryHeap<(u64, usize)> = BinaryHeap::with_capacity(candidate_cap.min(1024));
+
         if pattern.is_ascii() {
             let needle = pattern.to_ascii_lowercase();
             let finder = memmem::Finder::new(needle.as_bytes());
@@ -386,20 +469,10 @@ impl NtfsIndex {
                 if !self.alive[idx] {
                     continue;
                 }
-                if finder.find(self.slot_name_lower(idx).as_bytes()).is_some() {
-                    let frn = self.frns[idx];
-                    if let Some(path) = self.resolve_path(frn) {
-                        let attrs = self.attributes[idx];
-                        hits.push(QueryHit {
-                            frn,
-                            path,
-                            is_dir: (attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0,
-                            attributes: attrs,
-                        });
-                        if hits.len() >= limit {
-                            break;
-                        }
-                    }
+                let hay = self.slot_name_lower(idx).as_bytes();
+                if let Some(pos) = finder.find(hay) {
+                    let key = compute_rank_key(hay.len(), needle.len(), pos);
+                    push_top_candidate(&mut heap, (key, idx), candidate_cap);
                 }
             }
         } else {
@@ -408,24 +481,34 @@ impl NtfsIndex {
                 if !self.alive[idx] {
                     continue;
                 }
-                if self.slot_name(idx).to_lowercase().contains(&needle) {
-                    let frn = self.frns[idx];
-                    if let Some(path) = self.resolve_path(frn) {
-                        let attrs = self.attributes[idx];
-                        hits.push(QueryHit {
-                            frn,
-                            path,
-                            is_dir: (attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0,
-                            attributes: attrs,
-                        });
-                        if hits.len() >= limit {
-                            break;
-                        }
-                    }
+                let lowered = self.slot_name(idx).to_lowercase();
+                if let Some(pos) = lowered.find(&needle) {
+                    let key = compute_rank_key(lowered.len(), needle.len(), pos);
+                    push_top_candidate(&mut heap, (key, idx), candidate_cap);
                 }
             }
         }
 
+        let sorted = heap.into_sorted_vec();
+        let mut hits = Vec::with_capacity(limit.min(sorted.len()));
+        for (key, idx) in sorted {
+            let frn = self.frns[idx];
+            if let Some(path) = self.resolve_path(frn) {
+                let attrs = self.attributes[idx];
+                hits.push((
+                    key,
+                    QueryHit {
+                        frn,
+                        path,
+                        is_dir: (attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0,
+                        attributes: attrs,
+                    },
+                ));
+                if hits.len() >= limit {
+                    break;
+                }
+            }
+        }
         hits
     }
 
@@ -471,6 +554,25 @@ impl NtfsIndex {
         self.next_usn
     }
 
+    #[inline]
+    pub fn volume_serial(&self) -> u32 {
+        self.volume_serial
+    }
+
+    #[inline]
+    pub fn set_volume_serial(&mut self, serial: u32) {
+        self.volume_serial = serial;
+    }
+
+    #[inline]
+    pub fn volume_char(&self) -> char {
+        self.volume_root
+            .chars()
+            .next()
+            .unwrap_or('C')
+            .to_ascii_uppercase()
+    }
+
     pub fn set_journal_cursor(&mut self, journal_id: u64, next_usn: i64) {
         self.journal_id = journal_id;
         self.next_usn = next_usn;
@@ -478,6 +580,577 @@ impl NtfsIndex {
 
     pub fn set_initial_scan_ms(&mut self, ms: f64) {
         self.initial_scan_ms = ms;
+    }
+
+    /// Sauvegarde un snapshot binaire compact vérifié par BLAKE3 de manière atomique (`.tmp` + `MoveFileExW`).
+    /// Purge les tombstones et fragments morts issus des renommages précédents.
+    pub fn save_snapshot(&self, path: &Path) -> IndexResult<()> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+
+        let live_count = self.frn_to_slot.len();
+        let mut records: Vec<SnapshotRecord> = Vec::with_capacity(live_count);
+        let mut names_blob: Vec<u8> = Vec::with_capacity(self.names_pool.len());
+        let mut names_lower_blob: Vec<u8> = Vec::with_capacity(self.names_lower_pool.len());
+
+        for idx in 0..self.frns.len() {
+            if !self.alive[idx] {
+                continue;
+            }
+            let name = self.slot_name(idx);
+            let name_lower = self.slot_name_lower(idx);
+            let new_offset = u32::try_from(names_blob.len()).map_err(|_| {
+                IndexError::Protocol("names pool exceeds 4 GiB snapshot limit".to_owned())
+            })?;
+            let new_len = u16::try_from(name.len()).unwrap_or(u16::MAX);
+            let safe_name = truncate_utf8(name, usize::from(new_len));
+            let safe_len = safe_name.len() as u16;
+            let safe_lower = truncate_utf8(name_lower, safe_name.len());
+
+            names_blob.extend_from_slice(safe_name.as_bytes());
+            names_lower_blob.extend_from_slice(safe_lower.as_bytes());
+
+            records.push(SnapshotRecord {
+                frn: self.frns[idx],
+                parent_frn: self.parent_frns[idx],
+                name_offset: new_offset,
+                attributes: self.attributes[idx],
+                name_len: safe_len,
+                _pad: [0; 6],
+            });
+        }
+
+        let records_bytes_len = records.len() * size_of::<SnapshotRecord>();
+        let records_offset = SNAPSHOT_HEADER_BYTES;
+        let names_offset = align8(records_offset + records_bytes_len);
+        let names_pad = names_offset - (records_offset + records_bytes_len);
+        let names_lower_offset = align8(names_offset + names_blob.len());
+        let lower_pad = names_lower_offset - (names_offset + names_blob.len());
+
+        let mut header = SnapshotHeader {
+            magic: SNAPSHOT_MAGIC,
+            version: SNAPSHOT_VERSION,
+            volume_char: self.volume_char() as u8,
+            flags: SNAPSHOT_FLAG_HAS_LOWER_POOL,
+            _pad0: [0; 2],
+            volume_serial: self.volume_serial,
+            _pad1: 0,
+            root_frn: self.root_frn,
+            journal_id: self.journal_id,
+            next_usn: self.next_usn,
+            record_count: records.len() as u64,
+            names_pool_len: names_blob.len() as u64,
+            names_lower_pool_len: names_lower_blob.len() as u64,
+            records_offset: records_offset as u64,
+            names_offset: names_offset as u64,
+            names_lower_offset: names_lower_offset as u64,
+            blake3_hash: [0u8; 32],
+        };
+
+        // SAFETY: `SnapshotHeader` est `#[repr(C)]` avec padding explicite initialisé à zéro.
+        let header_prefix = unsafe {
+            std::slice::from_raw_parts(
+                (&header as *const SnapshotHeader).cast::<u8>(),
+                SNAPSHOT_HASH_OFFSET,
+            )
+        };
+        // SAFETY: `SnapshotRecord` est `#[repr(C)]` avec `_pad: [0; 6]` initialisé à zéro.
+        let records_raw = unsafe {
+            std::slice::from_raw_parts(records.as_ptr().cast::<u8>(), records_bytes_len)
+        };
+
+        let zero_pad = [0u8; 8];
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(header_prefix);
+        hasher.update(records_raw);
+        if names_pad > 0 {
+            hasher.update(&zero_pad[..names_pad]);
+        }
+        hasher.update(&names_blob);
+        if lower_pad > 0 {
+            hasher.update(&zero_pad[..lower_pad]);
+        }
+        hasher.update(&names_lower_blob);
+        header.blake3_hash = *hasher.finalize().as_bytes();
+
+        // SAFETY: `header` est entièrement initialisé, padding nul compris, avec `blake3_hash` finalisé.
+        let full_header_bytes = unsafe {
+            std::slice::from_raw_parts(
+                (&header as *const SnapshotHeader).cast::<u8>(),
+                SNAPSHOT_HEADER_BYTES,
+            )
+        };
+
+        let mut tmp_os = path.as_os_str().to_os_string();
+        tmp_os.push(".tmp");
+        let tmp_path = PathBuf::from(tmp_os);
+
+        {
+            let file = OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .write(true)
+                .open(&tmp_path)?;
+            let mut writer = BufWriter::with_capacity(4 * 1024 * 1024, file);
+            writer.write_all(full_header_bytes)?;
+            writer.write_all(records_raw)?;
+            if names_pad > 0 {
+                writer.write_all(&zero_pad[..names_pad])?;
+            }
+            writer.write_all(&names_blob)?;
+            if lower_pad > 0 {
+                writer.write_all(&zero_pad[..lower_pad])?;
+            }
+            writer.write_all(&names_lower_blob)?;
+            writer.flush()?;
+            writer.get_ref().sync_data()?;
+        }
+
+        if let Err(err) = atomic_replace_file(&tmp_path, path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    /// Charge un snapshot via `memmap2::Mmap`, vérifie le digest BLAKE3 et réhydrate l'arène SoA (< 50 ms à froid).
+    pub fn load_snapshot(path: &Path) -> IndexResult<Self> {
+        let t0 = Instant::now();
+        let file = File::open(path)?;
+        let file_len = file.metadata()?.len();
+        if file_len < SNAPSHOT_HEADER_BYTES as u64 {
+            return Err(IndexError::Protocol("snapshot truncated (<128B header)".to_owned()));
+        }
+
+        // SAFETY: Les snapshots sont remplacés atomiquement via `MoveFileExW` (jamais mutés en place);
+        // tous les octets sont vérifiés par BLAKE3 et copiés dans des buffers détenus avant le drop du mapping.
+        let mmap = unsafe { Mmap::map(&file)? };
+        let data: &[u8] = &mmap;
+
+        if data.len() < SNAPSHOT_HEADER_BYTES {
+            return Err(IndexError::Protocol("snapshot truncated (<128B header)".to_owned()));
+        }
+
+        // SAFETY: `data.len() >= 128`; `read_unaligned` est sûr quel que soit l'alignement de base.
+        let header: SnapshotHeader =
+            unsafe { std::ptr::read_unaligned(data.as_ptr().cast::<SnapshotHeader>()) };
+
+        if header.magic != SNAPSHOT_MAGIC {
+            return Err(IndexError::Protocol("invalid snapshot magic".to_owned()));
+        }
+        if header.version != SNAPSHOT_VERSION {
+            return Err(IndexError::Protocol(format!(
+                "unsupported snapshot version {}",
+                header.version
+            )));
+        }
+        if !header.volume_char.is_ascii_alphabetic() {
+            return Err(IndexError::Protocol("invalid snapshot volume_char".to_owned()));
+        }
+
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(&data[..SNAPSHOT_HASH_OFFSET]);
+        hasher.update(&data[SNAPSHOT_HEADER_BYTES..]);
+        if hasher.finalize().as_bytes() != &header.blake3_hash {
+            return Err(IndexError::Protocol("snapshot BLAKE3 checksum mismatch".to_owned()));
+        }
+
+        let count = usize::try_from(header.record_count)
+            .map_err(|_| IndexError::Protocol("record_count overflow".to_owned()))?;
+        let rec_off = usize::try_from(header.records_offset)
+            .map_err(|_| IndexError::Protocol("records_offset overflow".to_owned()))?;
+        let rec_bytes = count
+            .checked_mul(size_of::<SnapshotRecord>())
+            .ok_or_else(|| IndexError::Protocol("records size overflow".to_owned()))?;
+        let rec_end = rec_off
+            .checked_add(rec_bytes)
+            .ok_or_else(|| IndexError::Protocol("records end overflow".to_owned()))?;
+
+        let names_off = usize::try_from(header.names_offset)
+            .map_err(|_| IndexError::Protocol("names_offset overflow".to_owned()))?;
+        let names_len = usize::try_from(header.names_pool_len)
+            .map_err(|_| IndexError::Protocol("names_pool_len overflow".to_owned()))?;
+        let names_end = names_off
+            .checked_add(names_len)
+            .ok_or_else(|| IndexError::Protocol("names end overflow".to_owned()))?;
+
+        let lower_off = usize::try_from(header.names_lower_offset)
+            .map_err(|_| IndexError::Protocol("names_lower_offset overflow".to_owned()))?;
+        let lower_len = usize::try_from(header.names_lower_pool_len)
+            .map_err(|_| IndexError::Protocol("names_lower_pool_len overflow".to_owned()))?;
+        let lower_end = lower_off
+            .checked_add(lower_len)
+            .ok_or_else(|| IndexError::Protocol("names_lower end overflow".to_owned()))?;
+
+        if rec_off < SNAPSHOT_HEADER_BYTES
+            || rec_end > data.len()
+            || names_off < rec_end
+            || names_end > data.len()
+            || lower_end > data.len()
+        {
+            return Err(IndexError::Protocol("snapshot section bounds out of range".to_owned()));
+        }
+
+        let names_str = std::str::from_utf8(&data[names_off..names_end])
+            .map_err(|_| IndexError::Protocol("snapshot names_pool invalid UTF-8".to_owned()))?;
+        let names_pool = names_str.to_owned();
+
+        let names_lower_pool = if (header.flags & SNAPSHOT_FLAG_HAS_LOWER_POOL) != 0
+            && lower_len == names_len
+            && lower_off >= names_end
+        {
+            std::str::from_utf8(&data[lower_off..lower_end])
+                .map_err(|_| IndexError::Protocol("snapshot names_lower_pool invalid UTF-8".to_owned()))?
+                .to_owned()
+        } else {
+            let mut lowered = names_pool.clone();
+            lowered.make_ascii_lowercase();
+            lowered
+        };
+
+        let mut frns = Vec::with_capacity(count);
+        let mut parent_frns = Vec::with_capacity(count);
+        let mut name_offsets = Vec::with_capacity(count);
+        let mut name_lens = Vec::with_capacity(count);
+        let mut attributes = Vec::with_capacity(count);
+        let alive = vec![true; count];
+        let mut frn_to_slot = FxHashMap::with_capacity_and_hasher(count, FxBuildHasher);
+
+        let rec_slice = &data[rec_off..rec_end];
+        for (slot_idx, chunk) in rec_slice.chunks_exact(size_of::<SnapshotRecord>()).enumerate() {
+            // SAFETY: Chaque tranche fait exactement `size_of::<SnapshotRecord>()` octets; `read_unaligned` est sûr.
+            let rec: SnapshotRecord =
+                unsafe { std::ptr::read_unaligned(chunk.as_ptr().cast::<SnapshotRecord>()) };
+
+            let n_start = rec.name_offset as usize;
+            let n_end = n_start + usize::from(rec.name_len);
+            if n_end > names_pool.len()
+                || !names_pool.is_char_boundary(n_start)
+                || !names_pool.is_char_boundary(n_end)
+                || !names_lower_pool.is_char_boundary(n_start)
+                || !names_lower_pool.is_char_boundary(n_end)
+            {
+                return Err(IndexError::Protocol("corrupt name offset in snapshot record".to_owned()));
+            }
+            if frn_to_slot.insert(rec.frn, slot_idx as u32).is_some() {
+                return Err(IndexError::Protocol("duplicate FRN in snapshot".to_owned()));
+            }
+
+            frns.push(rec.frn);
+            parent_frns.push(rec.parent_frn);
+            name_offsets.push(rec.name_offset);
+            name_lens.push(rec.name_len);
+            attributes.push(rec.attributes);
+        }
+
+        let vol_char = (header.volume_char as char).to_ascii_uppercase();
+        Ok(Self {
+            volume_root: format!("{vol_char}:\\"),
+            volume_serial: header.volume_serial,
+            root_frn: header.root_frn,
+            journal_id: header.journal_id,
+            next_usn: header.next_usn,
+            initial_scan_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            deltas_applied: 0,
+            frns,
+            parent_frns,
+            name_offsets,
+            name_lens,
+            attributes,
+            alive,
+            names_pool,
+            names_lower_pool,
+            frn_to_slot,
+            free_slots: Vec::new(),
+        })
+    }
+
+    /// Vérifie si un snapshot chargé peut rattraper les deltas via `FSCTL_READ_USN_JOURNAL`
+    /// sans rescan complet de la MFT.
+    pub fn can_catch_up_from_journal(
+        &self,
+        expected_volume: char,
+        live_volume_serial: u32,
+        live_journal: &USN_JOURNAL_DATA_V0,
+    ) -> bool {
+        self.volume_char() == expected_volume.to_ascii_uppercase()
+            && self.volume_serial == live_volume_serial
+            && self.journal_id == live_journal.UsnJournalID
+            && self.next_usn >= live_journal.FirstUsn
+            && self.next_usn <= live_journal.NextUsn
+    }
+}
+
+#[inline]
+const fn align8(n: usize) -> usize {
+    (n + 7) & !7
+}
+
+#[inline]
+fn compute_rank_key(name_len: usize, needle_len: usize, pos: usize) -> u64 {
+    let tier: u64 = if name_len == needle_len {
+        0
+    } else if pos == 0 {
+        1
+    } else {
+        2
+    };
+    let pos_u16 = pos.min(u16::MAX as usize) as u64;
+    let len_u16 = name_len.min(u16::MAX as usize) as u64;
+    (tier << 48) | (pos_u16 << 32) | (len_u16 << 16)
+}
+
+#[inline]
+fn push_top_candidate(heap: &mut BinaryHeap<(u64, usize)>, item: (u64, usize), cap: usize) {
+    if heap.len() < cap {
+        heap.push(item);
+    } else if let Some(&worst) = heap.peek() {
+        if item < worst {
+            heap.pop();
+            heap.push(item);
+        }
+    }
+}
+
+fn atomic_replace_file(tmp: &Path, dst: &Path) -> IndexResult<()> {
+    let src_w = to_wide_null(tmp.as_os_str());
+    let dst_w = to_wide_null(dst.as_os_str());
+    // SAFETY: `src_w` et `dst_w` sont des chemins UTF-16 NUL-terminés valides.
+    unsafe {
+        MoveFileExW(
+            PCWSTR(src_w.as_ptr()),
+            PCWSTR(dst_w.as_ptr()),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    }
+    .map_err(|e| IndexError::Io(std::io::Error::from_raw_os_error(e.code().0)))
+}
+
+// ============================================================================
+// Index multi-volumes : agrégation + fusion top-K classée entre volumes NTFS
+// ============================================================================
+
+/// Conteneur thread-safe regroupant plusieurs `NtfsIndex` (un verrou `RwLock` par volume
+/// afin qu'un delta USN sur un volume ne bloque pas les requêtes sur les autres).
+#[derive(Debug, Clone, Default)]
+pub struct MultiVolumeIndex {
+    volumes: Vec<Arc<RwLock<NtfsIndex>>>,
+}
+
+impl MultiVolumeIndex {
+    pub fn new() -> Self {
+        Self {
+            volumes: Vec::new(),
+        }
+    }
+
+    pub fn from_indexes(indexes: Vec<NtfsIndex>) -> Self {
+        let mut multi = Self::new();
+        for idx in indexes {
+            multi.add_volume(idx);
+        }
+        multi
+    }
+
+    /// Ajoute ou remplace un volume dans l'index multi-volumes.
+    pub fn add_volume(&mut self, index: NtfsIndex) {
+        let vol = index.volume_char();
+        if let Some(existing) = self.get_shared_volume(vol) {
+            if let Ok(mut guard) = existing.write() {
+                *guard = index;
+                return;
+            }
+        }
+        self.volumes.push(Arc::new(RwLock::new(index)));
+    }
+
+    /// Enregistre un volume déjà encapsulé dans `Arc<RwLock<NtfsIndex>>` (partage direct avec un watcher USN).
+    pub fn add_shared_volume(&mut self, index: Arc<RwLock<NtfsIndex>>) {
+        let vol = index.read().map(|g| g.volume_char()).ok();
+        if let Some(v) = vol {
+            self.volumes.retain(|existing| {
+                existing.read().map(|g| g.volume_char() != v).unwrap_or(true)
+            });
+        }
+        self.volumes.push(index);
+    }
+
+    pub fn get_shared_volume(&self, volume_letter: char) -> Option<Arc<RwLock<NtfsIndex>>> {
+        let target = volume_letter.to_ascii_uppercase();
+        self.volumes
+            .iter()
+            .find(|v| v.read().map(|g| g.volume_char() == target).unwrap_or(false))
+            .cloned()
+    }
+
+    pub fn volume_count(&self) -> usize {
+        self.volumes.len()
+    }
+
+    pub fn volume_letters(&self) -> Vec<char> {
+        self.volumes
+            .iter()
+            .filter_map(|v| v.read().ok().map(|g| g.volume_char()))
+            .collect()
+    }
+
+    /// Fusionne et classe les meilleurs résultats top-K sur l'ensemble des volumes montés.
+    pub fn query(&self, pattern: &str, limit: usize) -> IndexResult<Vec<QueryHit>> {
+        if limit == 0 || self.volumes.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut merged: Vec<(u64, QueryHit)> = Vec::with_capacity(limit.saturating_mul(self.volumes.len()).min(1024));
+        for vol in &self.volumes {
+            let guard = vol
+                .read()
+                .map_err(|_| IndexError::Protocol("volume index lock poisoned".into()))?;
+            merged.extend(guard.query_ranked(pattern, limit));
+        }
+
+        merged.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.path.cmp(&b.1.path)));
+        merged.truncate(limit);
+        Ok(merged.into_iter().map(|(_, hit)| hit).collect())
+    }
+
+    /// Exporte tous les chemins triés sur l'ensemble des volumes.
+    pub fn export_all_paths(&self, limit: Option<usize>) -> IndexResult<Vec<String>> {
+        let mut all = Vec::new();
+        for vol in &self.volumes {
+            let guard = vol
+                .read()
+                .map_err(|_| IndexError::Protocol("volume index lock poisoned".into()))?;
+            all.extend(guard.export_all_paths(None));
+        }
+        all.sort_unstable();
+        if let Some(max) = limit {
+            all.truncate(max);
+        }
+        Ok(all)
+    }
+
+    /// Agrège les statistiques en conservant la compatibilité filaire exacte de `IndexStats`.
+    pub fn stats(&self) -> IndexResult<IndexStats> {
+        let per_vol = self.per_volume_stats()?;
+        if per_vol.len() == 1 {
+            return Ok(per_vol.into_iter().next().expect("len == 1"));
+        }
+        if per_vol.is_empty() {
+            return Ok(IndexStats {
+                volume: String::new(),
+                root_frn: 0,
+                journal_id: 0,
+                next_usn: 0,
+                entry_count: 0,
+                total_slots: 0,
+                name_pool_bytes: 0,
+                initial_scan_ms: 0.0,
+                deltas_applied: 0,
+            });
+        }
+
+        let volume = per_vol
+            .iter()
+            .map(|s| s.volume.as_str())
+            .collect::<Vec<_>>()
+            .join(",");
+        let first = &per_vol[0];
+        Ok(IndexStats {
+            volume,
+            root_frn: first.root_frn,
+            journal_id: first.journal_id,
+            next_usn: first.next_usn,
+            entry_count: per_vol.iter().map(|s| s.entry_count).sum(),
+            total_slots: per_vol.iter().map(|s| s.total_slots).sum(),
+            name_pool_bytes: per_vol.iter().map(|s| s.name_pool_bytes).sum(),
+            initial_scan_ms: per_vol
+                .iter()
+                .map(|s| s.initial_scan_ms)
+                .fold(0.0_f64, f64::max),
+            deltas_applied: per_vol.iter().map(|s| s.deltas_applied).sum(),
+        })
+    }
+
+    pub fn per_volume_stats(&self) -> IndexResult<Vec<IndexStats>> {
+        let mut out = Vec::with_capacity(self.volumes.len());
+        for vol in &self.volumes {
+            let guard = vol
+                .read()
+                .map_err(|_| IndexError::Protocol("volume index lock poisoned".into()))?;
+            out.push(guard.stats());
+        }
+        Ok(out)
+    }
+}
+
+/// Abstraction commune permettant à `PipeServer` de servir indifféremment un `RwLock<NtfsIndex>`
+/// ou un `MultiVolumeIndex` avec le même protocole filaire JSON.
+pub trait IndexBackend: Send + Sync {
+    fn query_hits(&self, pattern: &str, limit: usize) -> IndexResult<Vec<QueryHit>>;
+    fn index_stats(&self) -> IndexResult<IndexStats>;
+    fn dump_paths(&self, limit: Option<usize>) -> IndexResult<Vec<String>>;
+}
+
+impl IndexBackend for RwLock<NtfsIndex> {
+    fn query_hits(&self, pattern: &str, limit: usize) -> IndexResult<Vec<QueryHit>> {
+        let guard = self
+            .read()
+            .map_err(|_| IndexError::Protocol("index lock poisoned".into()))?;
+        Ok(guard.query(pattern, limit))
+    }
+
+    fn index_stats(&self) -> IndexResult<IndexStats> {
+        let guard = self
+            .read()
+            .map_err(|_| IndexError::Protocol("index lock poisoned".into()))?;
+        Ok(guard.stats())
+    }
+
+    fn dump_paths(&self, limit: Option<usize>) -> IndexResult<Vec<String>> {
+        let guard = self
+            .read()
+            .map_err(|_| IndexError::Protocol("index lock poisoned".into()))?;
+        Ok(guard.export_all_paths(limit))
+    }
+}
+
+impl IndexBackend for MultiVolumeIndex {
+    fn query_hits(&self, pattern: &str, limit: usize) -> IndexResult<Vec<QueryHit>> {
+        self.query(pattern, limit)
+    }
+
+    fn index_stats(&self) -> IndexResult<IndexStats> {
+        self.stats()
+    }
+
+    fn dump_paths(&self, limit: Option<usize>) -> IndexResult<Vec<String>> {
+        self.export_all_paths(limit)
+    }
+}
+
+impl IndexBackend for RwLock<MultiVolumeIndex> {
+    fn query_hits(&self, pattern: &str, limit: usize) -> IndexResult<Vec<QueryHit>> {
+        let guard = self
+            .read()
+            .map_err(|_| IndexError::Protocol("index lock poisoned".into()))?;
+        guard.query(pattern, limit)
+    }
+
+    fn index_stats(&self) -> IndexResult<IndexStats> {
+        let guard = self
+            .read()
+            .map_err(|_| IndexError::Protocol("index lock poisoned".into()))?;
+        guard.stats()
+    }
+
+    fn dump_paths(&self, limit: Option<usize>) -> IndexResult<Vec<String>> {
+        let guard = self
+            .read()
+            .map_err(|_| IndexError::Protocol("index lock poisoned".into()))?;
+        guard.export_all_paths(limit)
     }
 }
 
@@ -614,8 +1287,27 @@ pub fn open_volume_handle(volume_letter: char) -> IndexResult<OwnedHandle> {
     Ok(unsafe { OwnedHandle::from_raw(raw, "CreateFileW(volume)")? })
 }
 
-/// Récupère le véritable FRN 64 bits de la racine `X:\` via `GetFileInformationByHandle`.
-pub fn query_root_frn(volume_letter: char) -> IndexResult<u64> {
+/// Normalise une liste de volumes séparés par virgules (`"C,D"` ou `"C:,D:\"`) sans doublons.
+pub fn parse_volume_list(input: &str) -> IndexResult<Vec<char>> {
+    let mut out = Vec::new();
+    for part in input.split(',') {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let letter = parse_volume_letter(trimmed)?;
+        if !out.contains(&letter) {
+            out.push(letter);
+        }
+    }
+    if out.is_empty() {
+        return Err(IndexError::InvalidVolume(input.to_string()));
+    }
+    Ok(out)
+}
+
+/// Récupère `(root_frn, volume_serial)` pour la racine `X:\` via `GetFileInformationByHandle`.
+pub fn query_root_info(volume_letter: char) -> IndexResult<(u64, u32)> {
     let root_path = format!(r"{}:\", volume_letter.to_ascii_uppercase());
     let wide = to_wide_null(&root_path);
 
@@ -643,6 +1335,12 @@ pub fn query_root_frn(volume_letter: char) -> IndexResult<u64> {
         .map_err(|e| WinError::from_windows("GetFileInformationByHandle", e))?;
 
     let frn = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+    Ok((frn, info.dwVolumeSerialNumber))
+}
+
+/// Récupère le véritable FRN 64 bits de la racine `X:\` via `GetFileInformationByHandle`.
+pub fn query_root_frn(volume_letter: char) -> IndexResult<u64> {
+    let (frn, _) = query_root_info(volume_letter)?;
     Ok(frn)
 }
 
@@ -705,14 +1403,16 @@ pub fn query_usn_journal(volume: &OwnedHandle) -> IndexResult<USN_JOURNAL_DATA_V
     }
 }
 
-/// Effectue un scan initial complet de la MFT via `FSCTL_ENUM_USN_DATA`.
-pub fn build_initial_index(volume_letter: char) -> IndexResult<(OwnedHandle, NtfsIndex)> {
+fn build_initial_index_with_volume(
+    volume_letter: char,
+    volume: &OwnedHandle,
+    root_frn: u64,
+    volume_serial: u32,
+    journal: &USN_JOURNAL_DATA_V0,
+) -> IndexResult<NtfsIndex> {
     let start = Instant::now();
-    let volume = open_volume_handle(volume_letter)?;
-    let root_frn = query_root_frn(volume_letter)?;
-    let journal = query_usn_journal(&volume)?;
-
     let mut index = NtfsIndex::with_capacity(volume_letter, root_frn, 262_144);
+    index.set_volume_serial(volume_serial);
     index.set_journal_cursor(journal.UsnJournalID, journal.NextUsn);
 
     let mut enum_data = MFT_ENUM_DATA_V0 {
@@ -772,7 +1472,138 @@ pub fn build_initial_index(volume_letter: char) -> IndexResult<(OwnedHandle, Ntf
     }
 
     index.set_initial_scan_ms(start.elapsed().as_secs_f64() * 1000.0);
+    Ok(index)
+}
+
+/// Effectue un scan initial complet de la MFT via `FSCTL_ENUM_USN_DATA`.
+pub fn build_initial_index(volume_letter: char) -> IndexResult<(OwnedHandle, NtfsIndex)> {
+    let volume = open_volume_handle(volume_letter)?;
+    let (root_frn, volume_serial) = query_root_info(volume_letter)?;
+    let journal = query_usn_journal(&volume)?;
+    let index =
+        build_initial_index_with_volume(volume_letter, &volume, root_frn, volume_serial, &journal)?;
     Ok((volume, index))
+}
+
+/// Charge un snapshot valide s'il peut rattraper les deltas via USN Journal, sinon reconstruit
+/// l'index complet depuis la MFT et sauvegarde un snapshot à jour.
+pub fn load_or_build_index(
+    volume_letter: char,
+    snapshot_path: Option<&Path>,
+) -> IndexResult<(OwnedHandle, NtfsIndex)> {
+    let volume = open_volume_handle(volume_letter)?;
+    let (root_frn, volume_serial) = query_root_info(volume_letter)?;
+    let journal = query_usn_journal(&volume)?;
+
+    if let Some(path) = snapshot_path {
+        if path.exists() {
+            if let Ok(mut idx) = NtfsIndex::load_snapshot(path) {
+                if idx.can_catch_up_from_journal(volume_letter, volume_serial, &journal)
+                    && idx.root_frn == root_frn
+                {
+                    match catch_up_usn_on_index(&volume, &mut idx) {
+                        Ok(_applied) => return Ok((volume, idx)),
+                        Err(err) if err.is_journal_desync() => {
+                            // Le journal a wrappé pendant le rattrapage : fallback vers rescan MFT complet.
+                        }
+                        Err(err) => return Err(err),
+                    }
+                }
+            }
+        }
+    }
+
+    let index =
+        build_initial_index_with_volume(volume_letter, &volume, root_frn, volume_serial, &journal)?;
+    if let Some(path) = snapshot_path {
+        if let Err(err) = index.save_snapshot(path) {
+            eprintln!(
+                "[ntfs-index] warning: failed to save snapshot {}: {err}",
+                path.display()
+            );
+        }
+    }
+    Ok((volume, index))
+}
+
+fn read_usn_journal_batch(
+    volume: &OwnedHandle,
+    journal_id: u64,
+    start_usn: i64,
+    aligned_buf: &mut [u64],
+) -> IndexResult<Option<(i64, Vec<ParsedUsnRecord>)>> {
+    let read_data = READ_USN_JOURNAL_DATA_V0 {
+        StartUsn: start_usn,
+        ReasonMask: 0xFFFF_FFFF,
+        ReturnOnlyOnClose: 0,
+        Timeout: 0,
+        BytesToWaitFor: 0,
+        UsnJournalID: journal_id,
+    };
+
+    let mut bytes_returned: u32 = 0;
+    let out_len = std::mem::size_of_val(aligned_buf) as u32;
+
+    // SAFETY: `read_data` et `aligned_buf` sont valides et alignés sur 8 octets.
+    let io_res = unsafe {
+        DeviceIoControl(
+            volume.raw(),
+            FSCTL_READ_USN_JOURNAL,
+            Some((&read_data as *const READ_USN_JOURNAL_DATA_V0).cast::<c_void>()),
+            size_of::<READ_USN_JOURNAL_DATA_V0>() as u32,
+            Some(aligned_buf.as_mut_ptr().cast::<c_void>()),
+            out_len,
+            Some(&mut bytes_returned),
+            None,
+        )
+    };
+
+    if let Err(err) = io_res {
+        if WIN32_ERROR::from_error(&err) == Some(ERROR_JOURNAL_ENTRY_DELETED) {
+            return Err(IndexError::JournalEntryDeleted);
+        }
+        return Err(WinError::from_windows("FSCTL_READ_USN_JOURNAL", err).into());
+    }
+
+    let len = (bytes_returned as usize).min(std::mem::size_of_val(aligned_buf));
+    if len <= 8 {
+        return Ok(None);
+    }
+
+    // SAFETY: `aligned_buf` est initialisé et `len` est borné à sa capacité en octets.
+    let byte_slice =
+        unsafe { std::slice::from_raw_parts(aligned_buf.as_ptr().cast::<u8>(), len) };
+
+    let Some((next_usn_raw, records)) = parse_usn_buffer(byte_slice) else {
+        return Ok(None);
+    };
+    Ok(Some((next_usn_raw as i64, records)))
+}
+
+fn catch_up_usn_on_index(volume: &OwnedHandle, index: &mut NtfsIndex) -> IndexResult<usize> {
+    let mut aligned_buf = vec![0u64; READ_BUFFER_BYTES / size_of::<u64>()];
+    let mut total_applied = 0usize;
+    let journal_id = index.journal_id();
+
+    loop {
+        let start_usn = index.next_usn();
+        let Some((next_usn, records)) =
+            read_usn_journal_batch(volume, journal_id, start_usn, &mut aligned_buf)?
+        else {
+            break;
+        };
+        if records.is_empty() {
+            index.set_journal_cursor(journal_id, next_usn);
+            break;
+        }
+        for rec in &records {
+            index.apply_usn_record(rec);
+        }
+        index.set_journal_cursor(journal_id, next_usn);
+        total_applied = total_applied.saturating_add(records.len());
+    }
+
+    Ok(total_applied)
 }
 
 /// Consomme un lot de deltas depuis le journal USN via `FSCTL_READ_USN_JOURNAL`.
@@ -788,46 +1619,11 @@ pub fn poll_usn_deltas(
         (guard.journal_id(), guard.next_usn())
     };
 
-    let read_data = READ_USN_JOURNAL_DATA_V0 {
-        StartUsn: start_usn,
-        ReasonMask: 0xFFFF_FFFF,
-        ReturnOnlyOnClose: 0,
-        Timeout: 0,
-        BytesToWaitFor: 0,
-        UsnJournalID: journal_id,
-    };
-
-    let mut bytes_returned: u32 = 0;
-    let out_len = std::mem::size_of_val(aligned_buf) as u32;
-
-    // SAFETY: `read_data` et `aligned_buf` sont valides et alignés sur 8 octets.
-    unsafe {
-        DeviceIoControl(
-            volume.raw(),
-            FSCTL_READ_USN_JOURNAL,
-            Some((&read_data as *const READ_USN_JOURNAL_DATA_V0).cast::<c_void>()),
-            size_of::<READ_USN_JOURNAL_DATA_V0>() as u32,
-            Some(aligned_buf.as_mut_ptr().cast::<c_void>()),
-            out_len,
-            Some(&mut bytes_returned),
-            None,
-        )
-    }
-    .map_err(|e| WinError::from_windows("FSCTL_READ_USN_JOURNAL", e))?;
-
-    let len = (bytes_returned as usize).min(std::mem::size_of_val(aligned_buf));
-    if len <= 8 {
-        return Ok(0);
-    }
-
-    // SAFETY: `aligned_buf` est initialisé et `len` est borné à sa capacité en octets.
-    let byte_slice =
-        unsafe { std::slice::from_raw_parts(aligned_buf.as_ptr().cast::<u8>(), len) };
-
-    let Some((next_usn_raw, records)) = parse_usn_buffer(byte_slice) else {
+    let Some((next_usn, records)) =
+        read_usn_journal_batch(volume, journal_id, start_usn, aligned_buf)?
+    else {
         return Ok(0);
     };
-    let next_usn = next_usn_raw as i64;
 
     let mut guard = index
         .write()
@@ -841,17 +1637,35 @@ pub fn poll_usn_deltas(
 }
 
 /// Boucle temps réel de consommation du journal USN jusqu'à l'activation de `stop_flag`.
+/// En cas d'erreur `ERROR_JOURNAL_ENTRY_DELETED`, reconstruit automatiquement l'index via rescan MFT.
 pub fn run_usn_watch_loop(
-    volume: OwnedHandle,
+    mut volume: OwnedHandle,
     index: Arc<RwLock<NtfsIndex>>,
     stop_flag: Arc<AtomicBool>,
     poll_interval: Duration,
 ) -> IndexResult<()> {
     let mut aligned_buf = vec![0u64; READ_BUFFER_BYTES / size_of::<u64>()];
     while !stop_flag.load(Ordering::Acquire) {
-        let applied = poll_usn_deltas(&volume, &index, &mut aligned_buf)?;
-        if applied == 0 {
-            std::thread::sleep(poll_interval);
+        match poll_usn_deltas(&volume, &index, &mut aligned_buf) {
+            Ok(0) => std::thread::sleep(poll_interval),
+            Ok(_) => {}
+            Err(err) if err.is_journal_desync() => {
+                let vol_char = {
+                    let guard = index
+                        .read()
+                        .map_err(|_| IndexError::Protocol("RwLock poisoned".into()))?;
+                    guard.volume_char()
+                };
+                let (new_vol, rebuilt) = build_initial_index(vol_char)?;
+                {
+                    let mut guard = index
+                        .write()
+                        .map_err(|_| IndexError::Protocol("RwLock poisoned".into()))?;
+                    *guard = rebuilt;
+                }
+                volume = new_vol;
+            }
+            Err(err) => return Err(err),
         }
     }
     Ok(())
@@ -861,57 +1675,84 @@ pub fn run_usn_watch_loop(
 // Serveur & Client Named Pipe (`\\.\pipe\win-turbo-index`)
 // ============================================================================
 
+/// Serveur Named Pipe local (`\\.\pipe\win-turbo-index`) compatible mono-volume et multi-volumes.
+#[derive(Debug, Clone)]
+pub struct PipeServer {
+    pipe_name: String,
+}
+
+impl PipeServer {
+    pub fn new(pipe_name: impl Into<String>) -> Self {
+        Self {
+            pipe_name: pipe_name.into(),
+        }
+    }
+
+    pub fn pipe_name(&self) -> &str {
+        &self.pipe_name
+    }
+
+    /// Lance le serveur Named Pipe synchrone sur un backend `NtfsIndex` ou `MultiVolumeIndex`.
+    pub fn serve<B: IndexBackend>(
+        &self,
+        backend: Arc<B>,
+        stop_flag: Arc<AtomicBool>,
+    ) -> IndexResult<()> {
+        let pipe_wide = to_wide_null(&self.pipe_name);
+
+        while !stop_flag.load(Ordering::Acquire) {
+            // SAFETY: `pipe_wide` est NUL-terminé; les paramètres de tampon et mode sont valides.
+            let raw_pipe = unsafe {
+                CreateNamedPipeW(
+                    PCWSTR(pipe_wide.as_ptr()),
+                    PIPE_ACCESS_DUPLEX,
+                    PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                    PIPE_UNLIMITED_INSTANCES,
+                    PIPE_IO_BUF_BYTES,
+                    PIPE_IO_BUF_BYTES,
+                    0,
+                    None,
+                )
+            };
+            if raw_pipe == INVALID_HANDLE_VALUE || raw_pipe.is_invalid() {
+                return Err(WinError::last_os("CreateNamedPipeW").into());
+            }
+
+            // SAFETY: `raw_pipe` est un handle de Named Pipe fraîchement créé et valide.
+            let pipe = unsafe { OwnedHandle::from_raw(raw_pipe, "CreateNamedPipeW")? };
+
+            // SAFETY: `pipe.raw()` est un serveur Named Pipe valide en attente de connexion.
+            let connect_res = unsafe { ConnectNamedPipe(pipe.raw(), None) };
+            if let Err(err) = connect_res {
+                if WIN32_ERROR::from_error(&err) != Some(ERROR_PIPE_CONNECTED) {
+                    continue;
+                }
+            }
+
+            if stop_flag.load(Ordering::Acquire) {
+                // SAFETY: Déconnexion propre avant destruction du handle.
+                let _ = unsafe { DisconnectNamedPipe(pipe.raw()) };
+                break;
+            }
+
+            handle_pipe_client(&pipe, backend.as_ref());
+            // SAFETY: `pipe.raw()` est connecté; flush puis déconnexion propre.
+            let _ = unsafe { FlushFileBuffers(pipe.raw()) };
+            // SAFETY: Déconnexion explicite du client avant `CloseHandle` dans `Drop`.
+            let _ = unsafe { DisconnectNamedPipe(pipe.raw()) };
+        }
+
+        Ok(())
+    }
+}
+
 /// Lance le serveur Named Pipe synchrone multi-requêtes jusqu'à `stop_flag`.
 pub fn run_named_pipe_server(
     pipe_name: &str,
     index: Arc<RwLock<NtfsIndex>>,
     stop_flag: Arc<AtomicBool>,
 ) -> IndexResult<()> {
-    let pipe_wide = to_wide_null(pipe_name);
-
-    while !stop_flag.load(Ordering::Acquire) {
-        // SAFETY: `pipe_wide` est NUL-terminé; les paramètres de tampon et mode sont valides.
-        let raw_pipe = unsafe {
-            CreateNamedPipeW(
-                PCWSTR(pipe_wide.as_ptr()),
-                PIPE_ACCESS_DUPLEX,
-                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
-                PIPE_UNLIMITED_INSTANCES,
-                PIPE_IO_BUF_BYTES,
-                PIPE_IO_BUF_BYTES,
-                0,
-                None,
-            )
-        };
-        if raw_pipe == INVALID_HANDLE_VALUE || raw_pipe.is_invalid() {
-            return Err(WinError::last_os("CreateNamedPipeW").into());
-        }
-
-        // SAFETY: `raw_pipe` est un handle de Named Pipe fraîchement créé et valide.
-        let pipe = unsafe { OwnedHandle::from_raw(raw_pipe, "CreateNamedPipeW")? };
-
-        // SAFETY: `pipe.raw()` est un serveur Named Pipe valide en attente de connexion.
-        let connect_res = unsafe { ConnectNamedPipe(pipe.raw(), None) };
-        if let Err(err) = connect_res {
-            if WIN32_ERROR::from_error(&err) != Some(ERROR_PIPE_CONNECTED) {
-                continue;
-            }
-        }
-
-        if stop_flag.load(Ordering::Acquire) {
-            // SAFETY: Déconnexion propre avant destruction du handle.
-            let _ = unsafe { DisconnectNamedPipe(pipe.raw()) };
-            break;
-        }
-
-        handle_pipe_client(&pipe, &index);
-        // SAFETY: `pipe.raw()` est connecté; flush puis déconnexion propre.
-        let _ = unsafe { FlushFileBuffers(pipe.raw()) };
-        // SAFETY: Déconnexion explicite du client avant `CloseHandle` dans `Drop`.
-        let _ = unsafe { DisconnectNamedPipe(pipe.raw()) };
-    }
-
-    Ok(())
+    PipeServer::new(pipe_name).serve(index, stop_flag)
 }
 
 /// Réveille immédiatement `ConnectNamedPipe` lors d'un arrêt propre.
@@ -934,7 +1775,7 @@ pub fn wake_named_pipe_server(pipe_name: &str) {
     }
 }
 
-fn handle_pipe_client(pipe: &OwnedHandle, index: &Arc<RwLock<NtfsIndex>>) {
+fn handle_pipe_client<B: IndexBackend>(pipe: &OwnedHandle, backend: &B) {
     let Ok(line) = read_line_from_handle(pipe, MAX_PIPE_REQUEST_BYTES) else {
         return;
     };
@@ -944,32 +1785,28 @@ fn handle_pipe_client(pipe: &OwnedHandle, index: &Arc<RwLock<NtfsIndex>>) {
 
     let response = match serde_json::from_str::<PipeRequest>(&line) {
         Ok(PipeRequest::Ping) => PipeResponse::Pong,
-        Ok(PipeRequest::Stats) => match index.read() {
-            Ok(guard) => PipeResponse::Stats {
-                stats: guard.stats(),
-            },
-            Err(_) => PipeResponse::Error {
-                message: "index lock poisoned".to_string(),
+        Ok(PipeRequest::Stats) => match backend.index_stats() {
+            Ok(stats) => PipeResponse::Stats { stats },
+            Err(err) => PipeResponse::Error {
+                message: err.to_string(),
             },
         },
         Ok(PipeRequest::Query { pattern, limit }) => {
             let t0 = Instant::now();
-            match index.read() {
-                Ok(guard) => PipeResponse::Hits {
-                    hits: guard.query(&pattern, limit),
+            match backend.query_hits(&pattern, limit) {
+                Ok(hits) => PipeResponse::Hits {
+                    hits,
                     elapsed_us: t0.elapsed().as_micros() as u64,
                 },
-                Err(_) => PipeResponse::Error {
-                    message: "index lock poisoned".to_string(),
+                Err(err) => PipeResponse::Error {
+                    message: err.to_string(),
                 },
             }
         }
-        Ok(PipeRequest::DumpPaths { limit }) => match index.read() {
-            Ok(guard) => PipeResponse::Paths {
-                paths: guard.export_all_paths(limit),
-            },
-            Err(_) => PipeResponse::Error {
-                message: "index lock poisoned".to_string(),
+        Ok(PipeRequest::DumpPaths { limit }) => match backend.dump_paths(limit) {
+            Ok(paths) => PipeResponse::Paths { paths },
+            Err(err) => PipeResponse::Error {
+                message: err.to_string(),
             },
         },
         Err(err) => PipeResponse::Error {
@@ -1168,10 +2005,246 @@ mod tests {
         assert_eq!(recs[0].name, "café_🚀.txt");
     }
 
+    #[test]
+    fn snapshot_save_and_load_roundtrip_strips_tombstones() {
+        let dir = std::env::temp_dir().join(format!("ntfs_idx_test_rt_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let snap_path = dir.join("c_vol.snap");
+
+        let root = 0x0005_0000_0000_0005;
+        let mut idx = NtfsIndex::with_capacity('C', root, 16);
+        idx.set_volume_serial(0xAABB_CCDD);
+        idx.set_journal_cursor(0x1122_3344_5566_7788, 98_765);
+
+        idx.upsert(10, root, "Users", FILE_ATTRIBUTE_DIRECTORY.0);
+        idx.upsert(20, 10, "OldName.txt", 0x20);
+        idx.upsert(20, 10, "NewName_🚀.txt", 0x20);
+        idx.upsert(30, 10, "ToDelete.log", 0x20);
+        assert!(idx.remove(30));
+
+        idx.save_snapshot(&snap_path).expect("save_snapshot");
+        let loaded = NtfsIndex::load_snapshot(&snap_path).expect("load_snapshot");
+
+        assert_eq!(loaded.volume_char(), 'C');
+        assert_eq!(loaded.volume_serial(), 0xAABB_CCDD);
+        assert_eq!(loaded.journal_id(), 0x1122_3344_5566_7788);
+        assert_eq!(loaded.next_usn(), 98_765);
+        assert_eq!(loaded.stats().entry_count, 2);
+        assert_eq!(loaded.stats().total_slots, 2);
+        assert_eq!(
+            loaded.resolve_path(20).as_deref(),
+            Some(r"C:\Users\NewName_🚀.txt")
+        );
+        assert!(loaded.resolve_path(30).is_none());
+        assert_eq!(loaded.query("newname_🚀", 10).len(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn snapshot_rejects_corruption_version_and_truncation() {
+        let dir = std::env::temp_dir().join(format!("ntfs_idx_test_bad_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let snap_path = dir.join("bad.snap");
+
+        let root = 5;
+        let mut idx = NtfsIndex::with_capacity('D', root, 8);
+        idx.set_volume_serial(42);
+        idx.upsert(10, root, "hello.txt", 0x20);
+        idx.save_snapshot(&snap_path).expect("save_snapshot");
+
+        let original = std::fs::read(&snap_path).expect("read snap");
+        assert!(original.len() > SNAPSHOT_HEADER_BYTES);
+
+        // Bitflip in payload -> BLAKE3 mismatch
+        let mut flipped = original.clone();
+        let last = flipped.len() - 1;
+        flipped[last] ^= 0xFF;
+        std::fs::write(&snap_path, &flipped).expect("write flipped");
+        assert!(NtfsIndex::load_snapshot(&snap_path).is_err());
+
+        // Unsupported version (even with updated checksum? here header change triggers version check first)
+        let mut bad_ver = original.clone();
+        bad_ver[8..12].copy_from_slice(&99u32.to_le_bytes());
+        std::fs::write(&snap_path, &bad_ver).expect("write bad version");
+        let err = NtfsIndex::load_snapshot(&snap_path).unwrap_err();
+        assert!(err.to_string().contains("unsupported snapshot version"));
+
+        // Invalid magic
+        let mut bad_magic = original.clone();
+        bad_magic[0..8].copy_from_slice(b"BADMAGIC");
+        std::fs::write(&snap_path, &bad_magic).expect("write bad magic");
+        let err = NtfsIndex::load_snapshot(&snap_path).unwrap_err();
+        assert!(err.to_string().contains("invalid snapshot magic"));
+
+        // Truncated (<128B)
+        std::fs::write(&snap_path, &original[..64]).expect("write truncated");
+        assert!(NtfsIndex::load_snapshot(&snap_path).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn snapshot_can_catch_up_from_journal_checks() {
+        let mut idx = NtfsIndex::with_capacity('C', 5, 4);
+        idx.set_volume_serial(0x1234);
+        idx.set_journal_cursor(777, 500);
+
+        let live = USN_JOURNAL_DATA_V0 {
+            UsnJournalID: 777,
+            FirstUsn: 100,
+            NextUsn: 900,
+            LowestValidUsn: 0,
+            MaxUsn: 100_000,
+            MaximumSize: 32 * 1024 * 1024,
+            AllocationDelta: 4 * 1024 * 1024,
+        };
+        assert!(idx.can_catch_up_from_journal('c', 0x1234, &live));
+        assert!(!idx.can_catch_up_from_journal('D', 0x1234, &live));
+        assert!(!idx.can_catch_up_from_journal('C', 0x9999, &live));
+
+        let mut wrapped = live;
+        wrapped.FirstUsn = 600;
+        assert!(!idx.can_catch_up_from_journal('C', 0x1234, &wrapped));
+
+        let mut recreated = live;
+        recreated.UsnJournalID = 888;
+        assert!(!idx.can_catch_up_from_journal('C', 0x1234, &recreated));
+    }
+
+    #[test]
+    fn multi_volume_index_merges_and_ranks_topk_across_volumes() {
+        let mut idx_c = NtfsIndex::with_capacity('C', 5, 16);
+        idx_c.set_volume_serial(1);
+        idx_c.upsert(10, 5, "work", FILE_ATTRIBUTE_DIRECTORY.0);
+        idx_c.upsert(11, 10, "archive_target_2024.log", 0x20);
+        idx_c.upsert(12, 10, "target_notes.md", 0x20);
+
+        let mut idx_d = NtfsIndex::with_capacity('D', 5, 16);
+        idx_d.set_volume_serial(2);
+        idx_d.upsert(20, 5, "data", FILE_ATTRIBUTE_DIRECTORY.0);
+        idx_d.upsert(21, 20, "target", 0x20);
+        idx_d.upsert(22, 20, "target_fast.txt", 0x20);
+
+        let multi = MultiVolumeIndex::from_indexes(vec![idx_c, idx_d]);
+        assert_eq!(multi.volume_count(), 2);
+        assert_eq!(multi.volume_letters(), vec!['C', 'D']);
+
+        let hits = multi.query("target", 3).expect("multi query");
+        assert_eq!(hits.len(), 3);
+        // Exact match on D:\ must rank #1 ahead of prefix/substring matches on C:\ and D:\
+        assert_eq!(hits[0].path, r"D:\data\target");
+        // Prefix matches (`target_fast.txt`, `target_notes.md`) must beat substring (`archive_target_2024.log`)
+        assert!(
+            hits[1].path.ends_with("target_fast.txt") || hits[1].path.ends_with("target_notes.md")
+        );
+        assert!(hits.iter().all(|h| !h.path.ends_with("archive_target_2024.log")));
+
+        let stats = multi.stats().expect("stats");
+        assert_eq!(stats.volume, r"C:\,D:\");
+        assert_eq!(stats.entry_count, 6);
+
+        let all_paths = multi.export_all_paths(None).expect("export");
+        assert_eq!(all_paths.len(), 6);
+        assert!(all_paths.windows(2).all(|w| w[0] <= w[1]));
+    }
+
+    #[test]
+    fn pipe_server_serves_multi_volume_requests_roundtrip() {
+        let mut idx_c = NtfsIndex::with_capacity('C', 5, 8);
+        idx_c.upsert(10, 5, "alpha_c.txt", 0x20);
+        let mut idx_d = NtfsIndex::with_capacity('D', 5, 8);
+        idx_d.upsert(20, 5, "alpha", 0x20);
+
+        let multi = Arc::new(MultiVolumeIndex::from_indexes(vec![idx_c, idx_d]));
+        let pipe_name = format!(r"\\.\pipe\win-turbo-index-test-{}", std::process::id());
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let srv_pipe = pipe_name.clone();
+        let srv_stop = Arc::clone(&stop);
+        let srv_multi = Arc::clone(&multi);
+        let handle = std::thread::spawn(move || {
+            PipeServer::new(srv_pipe).serve(srv_multi, srv_stop)
+        });
+
+        // Wait briefly for CreateNamedPipeW to bind
+        let mut pong = None;
+        for _ in 0..40 {
+            if let Ok(resp) = send_pipe_request(&pipe_name, &PipeRequest::Ping) {
+                pong = Some(resp);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert!(matches!(pong, Some(PipeResponse::Pong)));
+
+        match send_pipe_request(
+            &pipe_name,
+            &PipeRequest::Query {
+                pattern: "alpha".to_string(),
+                limit: 5,
+            },
+        )
+        .expect("query via pipe")
+        {
+            PipeResponse::Hits { hits, .. } => {
+                assert_eq!(hits.len(), 2);
+                assert_eq!(hits[0].path, r"D:\alpha");
+                assert_eq!(hits[1].path, r"C:\alpha_c.txt");
+            }
+            other => panic!("unexpected response: {other:?}"),
+        }
+
+        match send_pipe_request(&pipe_name, &PipeRequest::Stats).expect("stats via pipe") {
+            PipeResponse::Stats { stats } => {
+                assert_eq!(stats.entry_count, 2);
+                assert_eq!(stats.volume, r"C:\,D:\");
+            }
+            other => panic!("unexpected response: {other:?}"),
+        }
+
+        stop.store(true, Ordering::Release);
+        wake_named_pipe_server(&pipe_name);
+        handle.join().expect("server thread join").expect("server exit ok");
+    }
+
     proptest! {
         #[test]
         fn parse_usn_buffer_never_panics_on_arbitrary_bytes(data in proptest::collection::vec(any::<u8>(), 0..512)) {
             let _ = parse_usn_buffer(&data);
+        }
+
+        #[test]
+        fn load_snapshot_never_panics_on_arbitrary_bytes(data in proptest::collection::vec(any::<u8>(), 0..512)) {
+            let dir = std::env::temp_dir().join(format!("ntfs_idx_prop_bad_{}", std::process::id()));
+            let _ = std::fs::create_dir_all(&dir);
+            let path = dir.join("fuzz.snap");
+            std::fs::write(&path, &data).expect("write fuzz snapshot");
+            let _ = NtfsIndex::load_snapshot(&path);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn snapshot_roundtrip_preserves_arbitrary_entries(
+            names in proptest::collection::vec("[A-Za-z0-9_\\-\\.]{1,24}", 1..32)
+        ) {
+            let dir = std::env::temp_dir().join(format!("ntfs_idx_prop_rt_{}", std::process::id()));
+            let _ = std::fs::create_dir_all(&dir);
+            let path = dir.join("prop.snap");
+
+            let root = 5u64;
+            let mut idx = NtfsIndex::with_capacity('C', root, names.len());
+            idx.set_volume_serial(77);
+            idx.set_journal_cursor(99, 123);
+            for (i, name) in names.iter().enumerate() {
+                idx.upsert(100 + i as u64, root, name, 0x20);
+            }
+            idx.save_snapshot(&path).expect("save_snapshot");
+            let loaded = NtfsIndex::load_snapshot(&path).expect("load_snapshot");
+            let expected = idx.export_all_paths(None);
+            let actual = loaded.export_all_paths(None);
+            let _ = std::fs::remove_dir_all(&dir);
+            prop_assert_eq!(actual, expected);
         }
     }
 }

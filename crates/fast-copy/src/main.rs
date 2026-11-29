@@ -29,6 +29,12 @@ enum Commands {
         #[arg(long)]
         verify_blake3: bool,
         #[arg(long)]
+        sync: bool,
+        #[arg(long)]
+        verify_sync_hash: bool,
+        #[arg(long)]
+        ioring: bool,
+        #[arg(long)]
         workers: Option<usize>,
         #[arg(long)]
         queue_depth: Option<usize>,
@@ -54,10 +60,23 @@ fn main() {
             src,
             dst,
             verify_blake3,
+            sync,
+            verify_sync_hash,
+            ioring,
             workers,
             queue_depth,
             json,
-        } => cmd_copy(&src, &dst, verify_blake3, workers, queue_depth, json),
+        } => cmd_copy(
+            &src,
+            &dst,
+            verify_blake3,
+            sync,
+            verify_sync_hash,
+            ioring,
+            workers,
+            queue_depth,
+            json,
+        ),
         Commands::BenchHash { path, json } => cmd_bench_hash(&path, json),
         Commands::Cleanup { dst, json } => cmd_cleanup(&dst, json),
     };
@@ -68,10 +87,14 @@ fn main() {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn cmd_copy(
     src: &std::path::Path,
     dst: &std::path::Path,
     verify_blake3: bool,
+    sync: bool,
+    verify_sync_hash: bool,
+    use_ioring: bool,
     workers: Option<usize>,
     queue_depth: Option<usize>,
     json: bool,
@@ -80,6 +103,10 @@ fn cmd_copy(
         verify_blake3,
         workers,
         queue_depth,
+        sync,
+        verify_sync_hash,
+        mtime_tolerance_100ns: 0,
+        use_ioring,
     };
     let report = copy_path(src, dst, &cfg)?;
     let self_metrics = collect_self_metrics()?;
@@ -95,12 +122,14 @@ fn cmd_copy(
         );
     } else {
         println!(
-            "engine={} | storage={:?} | workers={} | qd={} | files={} | bytes={} | {:.2} ms | {:.1} MiB/s | {:.0} files/s | verified={}",
+            "engine={} | storage={:?} | same_disk={} | workers={} | qd={} | files={} | skipped={} | bytes={} | {:.2} ms | {:.1} MiB/s | {:.0} files/s | verified={}",
             report.engine,
             report.storage_profile.kind,
+            report.same_physical_disk,
             report.workers_used,
             report.queue_depth_used,
             report.files_copied,
+            report.files_skipped,
             report.bytes_copied,
             report.elapsed_ms,
             report.throughput_mib_s,

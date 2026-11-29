@@ -37,7 +37,19 @@ if (-not (Test-Path -LiteralPath $TargetBinDir)) {
     throw "Release binary directory not found: $TargetBinDir. Build with 'cargo build --release --workspace' first."
 }
 
-$requiredBins = @("ntfs-index.exe", "fast-copy.exe", "fast-parse.exe", "win-ui-daemon.exe", "win-telemetry.exe")
+$requiredBins = @(
+    "ntfs-index.exe",
+    "fast-copy.exe",
+    "fast-parse.exe",
+    "win-ui-daemon.exe",
+    "win-telemetry.exe",
+    "win-scheduler.exe",
+    "win-mem.exe",
+    "win-cleaner.exe",
+    "win-compress.exe",
+    "win-shell-audit.exe",
+    "win-dns.exe"
+)
 foreach ($b in $requiredBins) {
     $p = Join-Path $TargetBinDir $b
     if (-not (Test-Path -LiteralPath $p)) {
@@ -249,6 +261,20 @@ try {
         $cimStats = Get-Stats -Values $cimSamples.ToArray()
         $telOut = (& "$binDir\win-telemetry.exe" bench --seconds ([math]::Min($TelSecs, 10)) --hz 2 --json | ConvertFrom-Json)
 
+        # 6. Extended suite verification & micro-benchmarks (6 new Win10 modules)
+        Write-Host "  [BENCH 6/6] Running extended 6-module suite checks inside VM ..." -ForegroundColor Gray
+        $cleanTmp = "D:\_bench_win_cleaner_tmp"
+        if (Test-Path $cleanTmp) { cmd /c rd /s /q "$cleanTmp" }
+        $cleanerOut = (& "$binDir\win-cleaner.exe" bench-rm $cleanTmp --files 1000 --json | ConvertFrom-Json)
+        if (Test-Path $cleanTmp) { cmd /c rd /s /q "$cleanTmp" }
+
+        $compressOut = (& "$binDir\win-compress.exe" bench $logDir --json | ConvertFrom-Json)
+        $schedOut = (& "$binDir\win-scheduler.exe" bench --duration-ms 300 --json | ConvertFrom-Json)
+        $memOut = (& "$binDir\win-mem.exe" status --json | ConvertFrom-Json)
+        $shellOut = (& "$binDir\win-shell-audit.exe" scan --json | ConvertFrom-Json)
+        $dnsBenchOut = (& "$binDir\win-dns.exe" serve --bench --bench-iters 100 --bench-delay-ms 10 --json | ConvertFrom-Json)
+        $dnsSockOut = (& "$binDir\win-dns.exe" sockets --top 5 --json | ConvertFrom-Json)
+
         [ordered]@{
             modules = [ordered]@{
                 "ntfs-index" = [ordered]@{
@@ -271,6 +297,14 @@ try {
                     before = [ordered]@{ p50 = $cimStats.p50; p95 = $cimStats.p95; p99 = $cimStats.p99; private_ram_mb = 65.0 }
                     after  = [ordered]@{ p50 = [double]$telOut.p50_ms; p95 = [double]$telOut.p95_ms; p99 = [double]$telOut.p99_ms; private_ram_mb = [double]$telOut.private_ram_mb }
                 }
+            }
+            new_modules = [ordered]@{
+                "win-cleaner"     = $cleanerOut
+                "win-compress"    = $compressOut
+                "win-scheduler"   = $schedOut
+                "win-mem"         = $memOut
+                "win-shell-audit" = [ordered]@{ handlers_found = @($shellOut.handlers).Count; blocked_count = (@($shellOut.blocked_hkcu).Count + @($shellOut.blocked_hklm).Count); summary = $shellOut.summary }
+                "win-dns"         = [ordered]@{ bench = $dnsBenchOut; active_tcp = $dnsSockOut.total_tcp; active_udp = $dnsSockOut.total_udp }
             }
         }
     }
@@ -297,6 +331,7 @@ try {
         all_quality_gates = [bool]$gatesResult.all_quality_gates
         quality_gates     = $gatesResult
         modules           = $benchResult.modules
+        new_modules       = $benchResult.new_modules
     }
 
     [System.IO.File]::WriteAllText($outPath, ($reportObj | ConvertTo-Json -Depth 10), [System.Text.UTF8Encoding]::new($false))

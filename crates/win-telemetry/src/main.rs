@@ -7,8 +7,10 @@ use mimalloc::MiMalloc;
 use win_safe::collect_self_metrics;
 use win_telemetry::{
     capture_snapshot, capture_snapshot_with_scratch, ctrl_stop_requested, install_ctrl_handler,
-    run_telemetry_bench, sanitize_ifeo_args, EtwTelemetrySession, OwnedPdhQuery,
-    ProcessQueryScratch, TelemetryResult, ETW_SESSION_NAME,
+    is_ifeo_bare_taskmgr, is_interactive_console, kill_process, query_process_handles,
+    resume_process, run_telemetry_bench, run_tui, sanitize_ifeo_args, set_process_priority,
+    suspend_process, EtwTelemetrySession, OwnedPdhQuery, ProcessPriority, ProcessQueryScratch,
+    SortColumn, TelemetryResult, TuiConfig, ETW_SESSION_NAME,
 };
 
 #[global_allocator]
@@ -18,7 +20,7 @@ static GLOBAL: MiMalloc = MiMalloc;
 #[command(
     name = "win-telemetry",
     version,
-    about = "Télémétrie native Windows 10 (NtQuerySystemInformation + PDH RAII + ETW + support IFEO taskmgr.exe)"
+    about = "Télémétrie native Windows 10 (NtQuerySystemInformation + PDH RAII + ETW + TUI Task Manager + support IFEO taskmgr.exe)"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -27,6 +29,62 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
+    /// Interactive real-time Task Manager & NT telemetry dashboard.
+    Top {
+        #[arg(long, default_value_t = 1000)]
+        interval_ms: u64,
+        #[arg(long, default_value = "cpu")]
+        sort: SortColumn,
+        #[arg(long, default_value = "")]
+        filter: String,
+        #[arg(long)]
+        once: bool,
+        #[arg(long)]
+        force: bool,
+        #[arg(long, default_value_t = 64)]
+        limit: usize,
+    },
+    /// Inspect open kernel handles via SystemExtendedHandleInformation (class 64).
+    Handles {
+        #[arg(long)]
+        pid: Option<u32>,
+        #[arg(long, default_value_t = 25)]
+        limit: usize,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Terminate a process (guarded against PID <= 4 and self unless --force).
+    Kill {
+        #[arg(long)]
+        pid: u32,
+        #[arg(long, default_value_t = 1)]
+        exit_code: u32,
+        #[arg(long)]
+        force: bool,
+    },
+    /// Suspend a process via NtSuspendProcess (guarded unless --force).
+    Suspend {
+        #[arg(long)]
+        pid: u32,
+        #[arg(long)]
+        force: bool,
+    },
+    /// Resume a process via NtResumeProcess (guarded unless --force).
+    Resume {
+        #[arg(long)]
+        pid: u32,
+        #[arg(long)]
+        force: bool,
+    },
+    /// Set process priority class via SetPriorityClass (guarded unless --force).
+    Priority {
+        #[arg(long)]
+        pid: u32,
+        #[arg(long)]
+        level: ProcessPriority,
+        #[arg(long)]
+        force: bool,
+    },
     Snapshot {
         #[arg(long, default_value_t = 20)]
         top: usize,
@@ -57,30 +115,105 @@ enum Commands {
 
 fn main() {
     let raw_args: Vec<String> = std::env::args().collect();
+    let ifeo_bare_taskmgr = is_ifeo_bare_taskmgr(&raw_args);
     let clean_args = sanitize_ifeo_args(raw_args);
     let cli = Cli::parse_from(clean_args);
 
     let _ = install_ctrl_handler();
 
-    let res = match cli.command.unwrap_or(Commands::Snapshot {
-        top: 20,
-        json: false,
-    }) {
-        Commands::Snapshot { top, json } => cmd_snapshot(top, json),
-        Commands::Watch {
-            interval_ms,
-            etw,
-            duration_secs,
-            json,
-            quiet,
-        } => cmd_watch(interval_ms, etw, duration_secs, json, quiet),
-        Commands::Bench { seconds, hz, json } => cmd_bench(seconds, hz, json),
+    let res = if ifeo_bare_taskmgr && is_interactive_console() {
+        run_tui(TuiConfig::default())
+    } else {
+        match cli.command {
+            None => {
+                if is_interactive_console() {
+                    run_tui(TuiConfig::default())
+                } else {
+                    cmd_snapshot(20, false)
+                }
+            }
+            Some(Commands::Top {
+                interval_ms,
+                sort,
+                filter,
+                once,
+                force,
+                limit,
+            }) => run_tui(TuiConfig {
+                interval_ms,
+                sort_by: sort,
+                descending: true,
+                filter,
+                once,
+                force,
+                limit,
+            }),
+            Some(Commands::Handles { pid, limit, json }) => cmd_handles(pid, limit, json),
+            Some(Commands::Kill {
+                pid,
+                exit_code,
+                force,
+            }) => kill_process(pid, exit_code, force),
+            Some(Commands::Suspend { pid, force }) => suspend_process(pid, force),
+            Some(Commands::Resume { pid, force }) => resume_process(pid, force),
+            Some(Commands::Priority { pid, level, force }) => {
+                set_process_priority(pid, level, force)
+            }
+            Some(Commands::Snapshot { top, json }) => cmd_snapshot(top, json),
+            Some(Commands::Watch {
+                interval_ms,
+                etw,
+                duration_secs,
+                json,
+                quiet,
+            }) => cmd_watch(interval_ms, etw, duration_secs, json, quiet),
+            Some(Commands::Bench { seconds, hz, json }) => cmd_bench(seconds, hz, json),
+        }
     };
 
     if let Err(err) = res {
         eprintln!("win-telemetry error: {err}");
         std::process::exit(1);
     }
+}
+
+fn cmd_handles(pid: Option<u32>, limit: usize, json: bool) -> TelemetryResult<()> {
+    let report = query_process_handles(pid, limit)?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!(
+            "total_system_handles={} | matching={} | truncated={} | retries={}",
+            report.total_system_handles,
+            report.matching_handles,
+            report.truncated,
+            report.resize_retries
+        );
+        if !report.top_consumers.is_empty() {
+            println!("{:<8} {:<30} {:>10}", "PID", "IMAGE", "HANDLES");
+            for c in &report.top_consumers {
+                println!(
+                    "{:<8} {:<30} {:>10}",
+                    c.pid,
+                    c.name.chars().take(30).collect::<String>(),
+                    c.handle_count
+                );
+            }
+        }
+        if pid.is_some() && !report.handles.is_empty() {
+            println!(
+                "{:<12} {:<8} {:<12} {:<18}",
+                "HANDLE", "TYPE", "ACCESS", "OBJECT"
+            );
+            for h in &report.handles {
+                println!(
+                    "0x{:<10X} {:<8} 0x{:<10X} 0x{:016X}",
+                    h.handle_value, h.object_type_index, h.granted_access, h.object_ptr
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 fn cmd_snapshot(top: usize, json: bool) -> TelemetryResult<()> {
@@ -181,6 +314,7 @@ fn cmd_watch(
                 "query_elapsed_us": snap.query_elapsed_us,
                 "process_count": snap.process_count,
                 "total_handles": snap.total_handles,
+                "total_io_bytes_per_sec": snap.total_io_bytes_per_sec,
                 "pdh": snap.pdh,
                 "etw_active": etw_guard.is_some(),
                 "self_private_ws_mb": self_m.private_working_set_bytes as f64 / (1024.0 * 1024.0),

@@ -11,39 +11,52 @@ use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::ptr::{self, NonNull};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc, OnceLock};
 use std::time::Instant;
 
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use win_safe::{query_ioring_capabilities, to_wide_null, OwnedHandle, WinError};
-use windows::core::PCWSTR;
+use win_safe::{
+    query_ioring_capabilities, supports_ioring_write, to_wide_null, OwnedHandle, OwnedIoRing,
+    WinError,
+};
+use windows::core::{PCSTR, PCWSTR};
 use windows::Win32::Foundation::{
-    ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_HANDLE_EOF, ERROR_IO_PENDING,
-    ERROR_NO_MORE_FILES, FILETIME, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
-    WIN32_ERROR,
+    GetLastError, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_HANDLE_EOF, ERROR_IO_PENDING,
+    ERROR_MORE_DATA, ERROR_NO_MORE_FILES, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS, FILETIME,
+    GENERIC_READ, GENERIC_WRITE, HANDLE, HMODULE, INVALID_HANDLE_VALUE, LUID, WIN32_ERROR,
+};
+use windows::Win32::Security::{
+    AdjustTokenPrivileges, LookupPrivilegeValueW, LUID_AND_ATTRIBUTES, SE_PRIVILEGE_ENABLED,
+    TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
 };
 use windows::Win32::Storage::FileSystem::{
     CreateDirectoryW, CreateFileW, FileAllocationInfo, FileBasicInfo, FileEndOfFileInfo,
     FileRenameInfo, FindClose, FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW,
-    FindNextFileW, GetFileAttributesW, GetFileInformationByHandle, MoveFileExW, ReadFile,
-    SetFileAttributesW, SetFileInformationByHandle, SetFileTime, WriteFile,
+    FindNextFileW, GetFileAttributesExW, GetFileAttributesW, GetFileInformationByHandle,
+    GetFileExInfoStandard, GetVolumeNameForVolumeMountPointW, GetVolumePathNameW, MoveFileExW,
+    ReadFile, SetFileAttributesW, SetFileInformationByHandle, SetFileTime, WriteFile,
     BY_HANDLE_FILE_INFORMATION, CREATE_ALWAYS, FILE_ALLOCATION_INFO, FILE_ATTRIBUTE_ARCHIVE,
     FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NORMAL,
     FILE_ATTRIBUTE_NOT_CONTENT_INDEXED, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT,
     FILE_ATTRIBUTE_SYSTEM, FILE_ATTRIBUTE_TEMPORARY, FILE_BASIC_INFO, FILE_END_OF_FILE_INFO,
     FILE_FLAGS_AND_ATTRIBUTES, FILE_FLAG_NO_BUFFERING, FILE_FLAG_OVERLAPPED,
     FILE_FLAG_SEQUENTIAL_SCAN, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    FIND_FIRST_EX_LARGE_FETCH, INVALID_FILE_ATTRIBUTES, MOVEFILE_REPLACE_EXISTING, OPEN_EXISTING,
-    WIN32_FIND_DATAW,
+    FILE_WRITE_FLAGS, FILE_WRITE_FLAGS_NONE, FIND_FIRST_EX_LARGE_FETCH, INVALID_FILE_ATTRIBUTES,
+    IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, IORING_BUFFER_REF, IORING_BUFFER_REF_0, IORING_CQE,
+    IORING_HANDLE_REF, IORING_HANDLE_REF_0, IORING_REF_RAW, IORING_SQE_FLAGS, IOSQE_FLAGS_NONE,
+    MOVEFILE_REPLACE_EXISTING, OPEN_EXISTING, WIN32_FILE_ATTRIBUTE_DATA, WIN32_FIND_DATAW,
 };
 use windows::Win32::System::Ioctl::IOCTL_STORAGE_QUERY_PROPERTY;
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::Memory::{
-    VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE,
+    GetLargePageMinimum, VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_LARGE_PAGES, MEM_RELEASE,
+    MEM_RESERVE, PAGE_READWRITE,
 };
 use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
-use windows::Win32::System::Threading::INFINITE;
+use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken, INFINITE};
 use windows::Win32::System::IO::{
     CancelIoEx, CreateIoCompletionPort, DeviceIoControl, GetQueuedCompletionStatus, OVERLAPPED,
 };
@@ -327,6 +340,205 @@ fn extract_drive_letter(path: &Path) -> Option<char> {
     }
 }
 
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+struct DiskExtentAbi {
+    disk_number: u32,
+    _pad: u32,
+    starting_offset: i64,
+    extent_length: i64,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+struct VolumeDiskExtentsHeaderAbi {
+    number_of_disk_extents: u32,
+    _pad: u32,
+}
+
+const _: () = assert!(size_of::<DiskExtentAbi>() == 24);
+const _: () = assert!(size_of::<VolumeDiskExtentsHeaderAbi>() == 8);
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiskTopology {
+    SamePhysicalDisk { shared_disks: Vec<u32> },
+    DifferentPhysicalDisks { src_disks: Vec<u32>, dst_disks: Vec<u32> },
+    Unknown,
+}
+
+impl DiskTopology {
+    #[inline]
+    pub fn is_same_physical_disk(&self) -> bool {
+        // Repli conservateur: traiter Unknown comme même disque pour éviter la contention de têtes inconnues.
+        !matches!(self, Self::DifferentPhysicalDisks { .. })
+    }
+}
+
+/// Résout un chemin quelconque (lettre de lecteur, point de montage, `\\?\Volume{...}\`)
+/// vers un chemin périphérique volume ouvrable par `CreateFileW`.
+fn resolve_volume_device_path(path: &Path) -> Option<String> {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().ok()?.join(path)
+    };
+    let raw = abs.to_string_lossy();
+
+    if let Some(rest) = raw.strip_prefix(r"\\?\Volume{") {
+        if let Some(end_brace) = rest.find('}') {
+            return Some(format!(r"\\?\Volume{{{}}}", &rest[..end_brace]));
+        }
+    }
+
+    let mut probe = abs.as_path();
+    while !probe.exists() {
+        match probe.parent() {
+            Some(p) if !p.as_os_str().is_empty() => probe = p,
+            _ => break,
+        }
+    }
+
+    let probe_wide = to_wide_null(probe);
+    let mut mount_point = vec![0u16; 512];
+    // SAFETY: `probe_wide` est NUL-terminé; `mount_point` est un tampon UTF-16 valide en écriture.
+    let got_mount = unsafe { GetVolumePathNameW(PCWSTR(probe_wide.as_ptr()), &mut mount_point) }.is_ok();
+    if got_mount {
+        let mut vol_guid = vec![0u16; 128];
+        // SAFETY: `mount_point` est NUL-terminé par `GetVolumePathNameW`; `vol_guid` est valide en écriture.
+        if unsafe { GetVolumeNameForVolumeMountPointW(PCWSTR(mount_point.as_ptr()), &mut vol_guid) }
+            .is_ok()
+        {
+            let len = vol_guid.iter().position(|&c| c == 0).unwrap_or(vol_guid.len());
+            let mut guid = String::from_utf16_lossy(&vol_guid[..len]);
+            while guid.ends_with('\\') {
+                guid.pop();
+            }
+            if !guid.is_empty() {
+                return Some(guid);
+            }
+        }
+    }
+
+    extract_drive_letter(&abs).map(|letter| format!(r"\\.\{letter}:"))
+}
+
+/// Interroge les numéros de disques physiques (`DiskNumber`) portant le volume de `path`
+/// via `IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS`.
+pub fn volume_disk_extents(path: &Path) -> Option<Vec<u32>> {
+    let vol_dev = resolve_volume_device_path(path)?;
+    let wide = to_wide_null(&vol_dev);
+
+    // SAFETY: `wide` est NUL-terminé; `dwDesiredAccess = 0` interroge les métadonnées volume sans élévation.
+    let raw_handle = unsafe {
+        CreateFileW(
+            PCWSTR(wide.as_ptr()),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAGS_AND_ATTRIBUTES(0),
+            HANDLE::default(),
+        )
+    }
+    .ok()?;
+
+    // SAFETY: `raw_handle` vient d'être retourné par `CreateFileW`.
+    let vol_handle = unsafe { OwnedHandle::from_raw(raw_handle, "CreateFileW(volume_extents)") }.ok()?;
+
+    let mut max_extents: usize = 16;
+    for _ in 0..3 {
+        let byte_len =
+            size_of::<VolumeDiskExtentsHeaderAbi>() + max_extents * size_of::<DiskExtentAbi>();
+        let mut buf = vec![0u64; byte_len.div_ceil(size_of::<u64>())];
+        let mut returned: u32 = 0;
+
+        // SAFETY: `vol_handle` est valide; `buf` est aligné sur 8 octets et dimensionné pour `buf.len() * 8`.
+        let ioctl_res = unsafe {
+            DeviceIoControl(
+                vol_handle.raw(),
+                IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS,
+                None,
+                0,
+                Some(buf.as_mut_ptr().cast::<c_void>()),
+                (buf.len() * size_of::<u64>()) as u32,
+                Some(&mut returned),
+                None,
+            )
+        };
+
+        match ioctl_res {
+            Ok(()) => {
+                if (returned as usize) < size_of::<VolumeDiskExtentsHeaderAbi>() {
+                    return None;
+                }
+                // SAFETY: `buf` est aligné sur 8 octets et initialisé sur `returned` octets.
+                let header = unsafe { &*(buf.as_ptr().cast::<VolumeDiskExtentsHeaderAbi>()) };
+                let count = header.number_of_disk_extents as usize;
+                let needed = size_of::<VolumeDiskExtentsHeaderAbi>()
+                    .saturating_add(count.saturating_mul(size_of::<DiskExtentAbi>()));
+                if (returned as usize) < needed {
+                    return None;
+                }
+
+                // SAFETY: `extents_ptr` suit immédiatement l'en-tête 8 octets, aligné sur 8 octets,
+                // et `count` éléments `DiskExtentAbi` tiennent dans `returned` octets.
+                let extents = unsafe {
+                    let extents_ptr = buf
+                        .as_ptr()
+                        .cast::<u8>()
+                        .add(size_of::<VolumeDiskExtentsHeaderAbi>())
+                        .cast::<DiskExtentAbi>();
+                    std::slice::from_raw_parts(extents_ptr, count)
+                };
+
+                let mut disks: Vec<u32> = extents.iter().map(|e| e.disk_number).collect();
+                disks.sort_unstable();
+                disks.dedup();
+                return Some(disks);
+            }
+            Err(err)
+                if WIN32_ERROR::from_error(&err) == Some(ERROR_MORE_DATA)
+                    && (returned as usize) >= size_of::<VolumeDiskExtentsHeaderAbi>() =>
+            {
+                // SAFETY: Sur `ERROR_MORE_DATA`, Windows écrit le `NumberOfDiskExtents` requis dans l'en-tête.
+                let header = unsafe { &*(buf.as_ptr().cast::<VolumeDiskExtentsHeaderAbi>()) };
+                max_extents = (header.number_of_disk_extents as usize).clamp(max_extents * 2, 4096);
+                continue;
+            }
+            Err(_) => return None,
+        }
+    }
+
+    None
+}
+
+/// Détermine si `src` et `dst` partagent au moins un disque physique sous-jacent.
+pub fn detect_disk_topology(src: &Path, dst: &Path) -> DiskTopology {
+    match (volume_disk_extents(src), volume_disk_extents(dst)) {
+        (Some(src_disks), Some(dst_disks)) if !src_disks.is_empty() && !dst_disks.is_empty() => {
+            let shared: Vec<u32> = src_disks
+                .iter()
+                .copied()
+                .filter(|d| dst_disks.contains(d))
+                .collect();
+            if shared.is_empty() {
+                DiskTopology::DifferentPhysicalDisks { src_disks, dst_disks }
+            } else {
+                DiskTopology::SamePhysicalDisk {
+                    shared_disks: shared,
+                }
+            }
+        }
+        _ => DiskTopology::Unknown,
+    }
+}
+
+/// Retourne `true` si `src` et `dst` partagent un disque physique (ou si la topologie est inconnue).
+pub fn same_physical_disk(src: &Path, dst: &Path) -> bool {
+    detect_disk_topology(src, dst).is_same_physical_disk()
+}
+
 pub fn to_extended_path(path: &Path) -> CopyResult<PathBuf> {
     let raw = path.to_string_lossy();
     if raw.starts_with(r"\\?\") || raw.starts_with(r"\\.\") {
@@ -607,11 +819,16 @@ fn set_end_of_file(handle: &OwnedHandle, size: u64) -> CopyResult<()> {
     Ok(())
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct CopyConfig {
     pub verify_blake3: bool,
     pub workers: Option<usize>,
     pub queue_depth: Option<usize>,
+    pub sync: bool,
+    pub verify_sync_hash: bool,
+    pub mtime_tolerance_100ns: u64,
+    pub use_ioring: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -621,9 +838,17 @@ pub struct CopyReport {
     pub workers_used: usize,
     pub queue_depth_used: usize,
     pub files_copied: u64,
+    #[serde(default)]
+    pub files_skipped: u64,
     pub bytes_copied: u64,
     pub no_buffering_files: u64,
     pub verified_blake3: bool,
+    #[serde(default)]
+    pub same_physical_disk: bool,
+    #[serde(default)]
+    pub large_pages_used: bool,
+    #[serde(default)]
+    pub ioring_used: bool,
     pub elapsed_ms: f64,
     pub throughput_mib_s: f64,
     pub files_per_sec: f64,
@@ -662,60 +887,541 @@ thread_local! {
     static IOCP_POOL: RefCell<Option<CachedIocpPool>> = const { RefCell::new(None) };
 }
 
-struct StagingSlab {
-    ptr: NonNull<u8>,
-    len: usize,
+fn try_enable_lock_memory_privilege() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let mut raw_token = HANDLE::default();
+        // SAFETY: `GetCurrentProcess` retourne un pseudo-handle valide; `raw_token` reçoit le jeton ouvert.
+        let opened = unsafe {
+            OpenProcessToken(
+                GetCurrentProcess(),
+                TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
+                &mut raw_token,
+            )
+        };
+        if opened.is_err() {
+            return false;
+        }
+        // SAFETY: `raw_token` vient d'être retourné par `OpenProcessToken`.
+        let Ok(token) = (unsafe { OwnedHandle::from_raw(raw_token, "OpenProcessToken") }) else {
+            return false;
+        };
+
+        let priv_name = to_wide_null("SeLockMemoryPrivilege");
+        let mut luid = LUID::default();
+        // SAFETY: `priv_name` est NUL-terminé; `luid` est un pointeur de sortie valide.
+        if unsafe { LookupPrivilegeValueW(PCWSTR::null(), PCWSTR(priv_name.as_ptr()), &mut luid) }
+            .is_err()
+        {
+            return false;
+        }
+
+        let tp = TOKEN_PRIVILEGES {
+            PrivilegeCount: 1,
+            Privileges: [LUID_AND_ATTRIBUTES {
+                Luid: luid,
+                Attributes: SE_PRIVILEGE_ENABLED,
+            }],
+        };
+
+        // SAFETY: `token` est valide avec `TOKEN_ADJUST_PRIVILEGES`; `tp` est initialisé pour 1 privilège.
+        if unsafe { AdjustTokenPrivileges(token.raw(), false, Some(&tp), 0, None, None) }.is_err()
+        {
+            return false;
+        }
+
+        // `AdjustTokenPrivileges` peut retourner Ok même avec `ERROR_NOT_ALL_ASSIGNED`; vérifier `GetLastError`.
+        // SAFETY: `GetLastError` lit le code d'erreur du thread appelant.
+        unsafe { GetLastError() == ERROR_SUCCESS }
+    })
 }
 
-// SAFETY: `StagingSlab` possède exclusivement son allocation mémoire et n'expose que `&[u8]` en parallèle.
+pub(crate) struct StagingSlab {
+    ptr: NonNull<u8>,
+    capacity: usize,
+    used: usize,
+    large_pages: bool,
+}
+
+// SAFETY: `StagingSlab` possède exclusivement sa région `VirtualAlloc` et n'expose que `&[u8]` en parallèle.
 unsafe impl Send for StagingSlab {}
 // SAFETY: L'accès concurrent depuis les workers Rayon se fait uniquement en lecture partagée (`&[u8]`).
 unsafe impl Sync for StagingSlab {}
 
 impl StagingSlab {
-    fn new(len: usize) -> Self {
-        if len == 0 {
-            return Self {
-                ptr: NonNull::dangling(),
-                len: 0,
-            };
+    pub(crate) fn allocate(requested_bytes: usize) -> CopyResult<Self> {
+        let clamped = requested_bytes.clamp(SECTOR_ALIGNMENT, RAM_STAGING_MAX_BYTES);
+
+        // Tente `MEM_LARGE_PAGES` uniquement si le privilège est actif et la taille >= page large minimum.
+        if try_enable_lock_memory_privilege() {
+            // SAFETY: `GetLargePageMinimum` est une requête Win32 pure sans précondition.
+            let lp_min = unsafe { GetLargePageMinimum() };
+            if lp_min > 0 && clamped >= lp_min {
+                let lp_size = round_up_usize(clamped, lp_min);
+                // SAFETY: `lp_size` est un multiple non nul de `GetLargePageMinimum()`.
+                let raw = unsafe {
+                    VirtualAlloc(
+                        None,
+                        lp_size,
+                        MEM_COMMIT | MEM_RESERVE | MEM_LARGE_PAGES,
+                        PAGE_READWRITE,
+                    )
+                };
+                if let Some(ptr) = NonNull::new(raw.cast::<u8>()) {
+                    return Ok(Self {
+                        ptr,
+                        capacity: lp_size,
+                        used: 0,
+                        large_pages: true,
+                    });
+                }
+            }
         }
-        // SAFETY: `VirtualAlloc(MEM_COMMIT | MEM_RESERVE)` alloue des pages alignées 64 KiB garanties zéro par l'OS sans memset préalable.
-        let raw = unsafe { VirtualAlloc(None, len, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) };
-        let ptr = NonNull::new(raw.cast::<u8>()).expect("StagingSlab VirtualAlloc OOM");
-        Self { ptr, len }
+
+        // Repli transparent vers `VirtualAlloc` standard 4 KiB.
+        let std_size = round_up_usize(clamped, SECTOR_ALIGNMENT);
+        // SAFETY: `std_size` est non nul et aligné; `MEM_COMMIT | MEM_RESERVE` alloue des pages RW privées.
+        let raw = unsafe { VirtualAlloc(None, std_size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) };
+        let ptr = NonNull::new(raw.cast::<u8>()).ok_or_else(|| CopyError::Io {
+            path: "<StagingSlab>".to_owned(),
+            source: std::io::Error::last_os_error(),
+        })?;
+
+        Ok(Self {
+            ptr,
+            capacity: std_size,
+            used: 0,
+            large_pages: false,
+        })
     }
 
-    fn len(&self) -> usize {
-        self.len
+    #[inline]
+    pub(crate) fn capacity(&self) -> usize {
+        self.capacity
     }
 
-    fn as_slice(&self) -> &[u8] {
-        if self.len == 0 {
-            return &[];
-        }
-        // SAFETY: `self.ptr` pointe vers `self.len` octets initialisés et valides pour la durée de `&self`.
-        unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn remaining(&self) -> usize {
+        self.capacity.saturating_sub(self.used)
     }
 
-    fn as_mut_slice(&mut self) -> &mut [u8] {
-        if self.len == 0 {
-            return &mut [];
+    #[inline]
+    pub(crate) fn used_large_pages(&self) -> bool {
+        self.large_pages
+    }
+
+    #[inline]
+    pub(crate) fn reset(&mut self) {
+        self.used = 0;
+    }
+
+    /// Réserve une tranche alignée 4 KiB dans le slab pour un fichier mis en cache RAM.
+    pub(crate) fn alloc_slice_mut(&mut self, len: usize) -> Option<(usize, &mut [u8])> {
+        let aligned_start = round_up_usize(self.used, SECTOR_ALIGNMENT);
+        let end = aligned_start.checked_add(len)?;
+        if end > self.capacity {
+            return None;
         }
-        // SAFETY: `self.ptr` pointe vers `self.len` octets initialisés et exclusivement empruntés par `&mut self`.
-        unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len) }
+        self.used = end;
+        // SAFETY: `[aligned_start..end]` est strictement inclus dans `[0..self.capacity]` et `&mut self` garantit l'exclusivité.
+        let slice =
+            unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr().add(aligned_start), len) };
+        Some((aligned_start, slice))
+    }
+
+    #[inline]
+    pub(crate) fn slice(&self, offset: usize, len: usize) -> &[u8] {
+        debug_assert!(offset.saturating_add(len) <= self.capacity);
+        // SAFETY: L'appelant passe `(offset, len)` produit par `alloc_slice_mut`, dans `[0..self.capacity]`.
+        unsafe { std::slice::from_raw_parts(self.ptr.as_ptr().add(offset), len) }
     }
 }
 
 impl Drop for StagingSlab {
     fn drop(&mut self) {
-        if self.len > 0 {
-            // SAFETY: `self.ptr` a été alloué avec `VirtualAlloc(MEM_COMMIT | MEM_RESERVE)` et est libéré avec `dwSize = 0`.
-            unsafe {
-                let _ = VirtualFree(self.ptr.as_ptr().cast::<c_void>(), 0, MEM_RELEASE);
+        // SAFETY: `self.ptr` a été alloué par `VirtualAlloc` avec `MEM_RESERVE`; `dwSize = 0` est requis pour `MEM_RELEASE`.
+        let _ = unsafe { VirtualFree(self.ptr.as_ptr().cast::<c_void>(), 0, MEM_RELEASE) };
+    }
+}
+
+pub(crate) struct StagedWaveItem<M> {
+    pub meta: M,
+    pub offset: usize,
+    pub len: usize,
+}
+
+struct FilledWave<M> {
+    slab: StagingSlab,
+    items: Vec<StagedWaveItem<M>>,
+}
+
+/// Exécute un pipeline double-buffering en vagues lorsque `src_disk != dst_disk`:
+/// le lecteur remplit la vague N+1 pendant que le pool écrivain vide la vague N.
+/// Retourne `Ok(used_large_pages)`.
+pub(crate) fn run_cross_disk_double_buffered_waves<M, FSize, FRead, FWrite, FBig>(
+    items: Vec<M>,
+    total_ram_budget: usize,
+    writer_pool: &rayon::ThreadPool,
+    item_size: FSize,
+    read_into_slice: FRead,
+    write_from_slice: FWrite,
+    oversized_fallback: FBig,
+) -> CopyResult<bool>
+where
+    M: Send + Sync,
+    FSize: Fn(&M) -> u64 + Send + Sync,
+    FRead: Fn(&M, &mut [u8]) -> CopyResult<usize> + Send + Sync,
+    FWrite: Fn(&M, &[u8]) -> CopyResult<()> + Sync,
+    FBig: Fn(&M) -> CopyResult<()> + Send + Sync,
+{
+    if items.is_empty() {
+        return Ok(false);
+    }
+
+    let total_payload: u64 = items.iter().map(&item_size).sum();
+    let half_budget = (total_ram_budget / 2).clamp(SECTOR_ALIGNMENT, RAM_STAGING_MAX_BYTES / 2);
+    // Prévoir la marge d'alignement 4 KiB par fichier afin que les petits lots tiennent en une seule vague.
+    let align_overhead = items.len().saturating_mul(SECTOR_ALIGNMENT);
+    let desired = usize::try_from(total_payload)
+        .unwrap_or(half_budget)
+        .saturating_add(align_overhead)
+        .clamp(SECTOR_ALIGNMENT, half_budget);
+
+    let slab_a = StagingSlab::allocate(desired)?;
+    let slab_b = StagingSlab::allocate(desired)?;
+    let used_large_pages = slab_a.used_large_pages() || slab_b.used_large_pages();
+    let slab_cap = slab_a.capacity();
+
+    let (free_tx, free_rx) = mpsc::sync_channel::<StagingSlab>(2);
+    let (ready_tx, ready_rx) = mpsc::sync_channel::<FilledWave<M>>(2);
+    free_tx.send(slab_a).expect("channel capacity is 2");
+    free_tx.send(slab_b).expect("channel capacity is 2");
+
+    let abort = AtomicBool::new(false);
+
+    std::thread::scope(|scope| {
+        let abort_ref = &abort;
+        let reader_handle = scope.spawn(move || -> CopyResult<()> {
+            let mut active_slab: Option<StagingSlab> = None;
+            let mut batch: Vec<StagedWaveItem<M>> = Vec::with_capacity(256);
+
+            for meta in items {
+                if abort_ref.load(Ordering::Acquire) {
+                    break;
+                }
+
+                let sz = item_size(&meta);
+                if sz as usize > slab_cap {
+                    // Vide la vague courante avant de streamer directement un fichier dépassant la capacité du slab.
+                    if !batch.is_empty() {
+                        if let Some(slab) = active_slab.take() {
+                            let send_items = std::mem::take(&mut batch);
+                            if ready_tx.send(FilledWave { slab, items: send_items }).is_err() {
+                                return Ok(());
+                            }
+                        }
+                    }
+                    if let Err(err) = oversized_fallback(&meta) {
+                        abort_ref.store(true, Ordering::Release);
+                        return Err(err);
+                    }
+                    continue;
+                }
+
+                let needed = sz as usize;
+                let need_new_slab = match active_slab.as_ref() {
+                    None => true,
+                    Some(s) => {
+                        round_up_usize(s.used, SECTOR_ALIGNMENT).saturating_add(needed)
+                            > s.capacity()
+                    }
+                };
+
+                if need_new_slab {
+                    if let Some(slab) = active_slab.take() {
+                        if !batch.is_empty() {
+                            let send_items = std::mem::take(&mut batch);
+                            if ready_tx.send(FilledWave { slab, items: send_items }).is_err() {
+                                return Ok(());
+                            }
+                        } else {
+                            let mut reused = slab;
+                            reused.reset();
+                            active_slab = Some(reused);
+                        }
+                    }
+                    if active_slab.is_none() {
+                        let Ok(mut next_slab) = free_rx.recv() else {
+                            return Ok(());
+                        };
+                        next_slab.reset();
+                        active_slab = Some(next_slab);
+                    }
+                }
+
+                let slab = active_slab.as_mut().expect("active slab initialized");
+                let (offset, dst_slice) = slab
+                    .alloc_slice_mut(needed)
+                    .expect("slab capacity verified above");
+                match read_into_slice(&meta, dst_slice) {
+                    Ok(actual) => batch.push(StagedWaveItem {
+                        meta,
+                        offset,
+                        len: actual,
+                    }),
+                    Err(err) => {
+                        abort_ref.store(true, Ordering::Release);
+                        return Err(err);
+                    }
+                }
+            }
+
+            if let Some(slab) = active_slab.take() {
+                if !batch.is_empty() {
+                    let _ = ready_tx.send(FilledWave { slab, items: batch });
+                }
+            }
+            drop(ready_tx);
+            Ok(())
+        });
+
+        let mut writer_err: Option<CopyError> = None;
+        while let Ok(wave) = ready_rx.recv() {
+            if abort.load(Ordering::Acquire) {
+                let _ = free_tx.send(wave.slab);
+                break;
+            }
+
+            let slab_ref = &wave.slab;
+            let res: CopyResult<()> = writer_pool.install(|| {
+                wave.items.par_iter().try_for_each(|entry| {
+                    if abort.load(Ordering::Acquire) {
+                        return Ok(());
+                    }
+                    let bytes = slab_ref.slice(entry.offset, entry.len);
+                    write_from_slice(&entry.meta, bytes)
+                })
+            });
+
+            if let Err(err) = res {
+                abort.store(true, Ordering::Release);
+                writer_err = Some(err);
+                break;
+            }
+
+            // Rend le slab au lecteur (ignorer si le lecteur a déjà terminé).
+            let _ = free_tx.send(wave.slab);
+        }
+        drop(ready_rx);
+        drop(free_tx);
+
+        let reader_res = reader_handle
+            .join()
+            .unwrap_or_else(|_| Err(CopyError::ThreadPool("reader thread panicked".to_owned())));
+
+        if let Some(err) = writer_err {
+            return Err(err);
+        }
+        reader_res?;
+        Ok(used_large_pages)
+    })
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SyncCheckOptions {
+    /// Lorsque `true`, vérifie aussi l'empreinte BLAKE3 si taille et mtime correspondent.
+    pub verify_blake3: bool,
+    /// Tolérance sur le delta `FILETIME` (en tranches de 100 ns; 0 pour NTFS strict).
+    pub mtime_tolerance_100ns: u64,
+}
+
+#[inline]
+fn filetime_to_u64(ft: FILETIME) -> u64 {
+    ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64)
+}
+
+#[inline]
+fn file_size_from_attr(attr: &WIN32_FILE_ATTRIBUTE_DATA) -> u64 {
+    ((attr.nFileSizeHigh as u64) << 32) | (attr.nFileSizeLow as u64)
+}
+
+fn query_file_attributes_ex(ext_path: &Path) -> CopyResult<Option<WIN32_FILE_ATTRIBUTE_DATA>> {
+    let wide = to_wide_null(ext_path);
+    // SAFETY: `WIN32_FILE_ATTRIBUTE_DATA` est un POD C zéro-initialisable.
+    let mut data: WIN32_FILE_ATTRIBUTE_DATA = unsafe { zeroed() };
+
+    // SAFETY: `wide` est NUL-terminé; `data` correspond à `GetFileExInfoStandard`.
+    let res = unsafe {
+        GetFileAttributesExW(
+            PCWSTR(wide.as_ptr()),
+            GetFileExInfoStandard,
+            (&mut data as *mut WIN32_FILE_ATTRIBUTE_DATA).cast::<c_void>(),
+        )
+    };
+
+    match res {
+        Ok(()) => Ok(Some(data)),
+        Err(err) => {
+            if matches!(
+                WIN32_ERROR::from_error(&err),
+                Some(ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND)
+            ) {
+                Ok(None)
+            } else {
+                Err(CopyError::Io {
+                    path: ext_path.display().to_string(),
+                    source: std::io::Error::from_raw_os_error(err.code().0),
+                })
             }
         }
     }
+}
+
+/// Vérification sync rapide lorsque les métadonnées source proviennent déjà de `FindFirstFileExW`.
+pub fn should_skip_sync_with_src_meta(
+    src_ext: &Path,
+    dst_ext: &Path,
+    src_size: u64,
+    src_last_write: FILETIME,
+    opts: SyncCheckOptions,
+) -> CopyResult<bool> {
+    let Some(dst_attr) = query_file_attributes_ex(dst_ext)? else {
+        return Ok(false);
+    };
+
+    if (dst_attr.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0) != 0 {
+        return Ok(false);
+    }
+
+    if file_size_from_attr(&dst_attr) != src_size {
+        return Ok(false);
+    }
+
+    let src_ticks = filetime_to_u64(src_last_write);
+    let dst_ticks = filetime_to_u64(dst_attr.ftLastWriteTime);
+    if src_ticks.abs_diff(dst_ticks) > opts.mtime_tolerance_100ns {
+        return Ok(false);
+    }
+
+    if opts.verify_blake3 {
+        let src_hash = hash_file_blake3(src_ext)?;
+        let dst_hash = hash_file_blake3(dst_ext)?;
+        return Ok(src_hash == dst_hash);
+    }
+
+    Ok(true)
+}
+
+/// Vérification complète `--sync`: compare taille, timestamp `FILETIME` et digest BLAKE3 optionnel.
+pub fn should_skip_sync(src: &Path, dst: &Path, opts: SyncCheckOptions) -> CopyResult<bool> {
+    let src_ext = to_extended_path(src)?;
+    let dst_ext = to_extended_path(dst)?;
+
+    let Some(src_attr) = query_file_attributes_ex(&src_ext)? else {
+        return Ok(false);
+    };
+    if (src_attr.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0) != 0 {
+        return Ok(false);
+    }
+
+    should_skip_sync_with_src_meta(
+        &src_ext,
+        &dst_ext,
+        file_size_from_attr(&src_attr),
+        src_attr.ftLastWriteTime,
+        opts,
+    )
+}
+
+type BuildIoRingReadFileFn = unsafe extern "system" fn(
+    *mut c_void,
+    IORING_HANDLE_REF,
+    IORING_BUFFER_REF,
+    u32,
+    u64,
+    usize,
+    IORING_SQE_FLAGS,
+) -> i32;
+type BuildIoRingWriteFileFn = unsafe extern "system" fn(
+    *mut c_void,
+    IORING_HANDLE_REF,
+    IORING_BUFFER_REF,
+    u32,
+    u64,
+    FILE_WRITE_FLAGS,
+    usize,
+    IORING_SQE_FLAGS,
+) -> i32;
+type SubmitIoRingFn = unsafe extern "system" fn(*mut c_void, u32, u32, *mut u32) -> i32;
+type PopIoRingCompletionFn = unsafe extern "system" fn(*mut c_void, *mut IORING_CQE) -> i32;
+
+struct IoRingBatchOps {
+    build_read: BuildIoRingReadFileFn,
+    build_write: BuildIoRingWriteFileFn,
+    submit: SubmitIoRingFn,
+    pop_completion: PopIoRingCompletionFn,
+}
+
+fn find_proc_in_kernel_dlls(symbol_nul: &[u8]) -> Option<unsafe extern "system" fn() -> isize> {
+    for dll in ["kernelbase.dll", "kernel32.dll"] {
+        let wide = to_wide_null(dll);
+        // SAFETY: `wide` est UTF-16 NUL-terminé; `GetModuleHandleW` retourne un module déjà chargé.
+        if let Ok(module) = unsafe { GetModuleHandleW(PCWSTR(wide.as_ptr())) } {
+            if !module.is_invalid() && module != HMODULE::default() {
+                // SAFETY: `module` est un HMODULE chargé valide et `symbol_nul` est NUL-terminé.
+                if let Some(proc_ptr) = unsafe { GetProcAddress(module, PCSTR(symbol_nul.as_ptr())) }
+                {
+                    return Some(proc_ptr);
+                }
+            }
+        }
+    }
+    None
+}
+
+impl IoRingBatchOps {
+    fn load() -> Option<&'static Self> {
+        static OPS: OnceLock<Option<IoRingBatchOps>> = OnceLock::new();
+        OPS.get_or_init(|| {
+            if !supports_ioring_write() {
+                return None;
+            }
+            let r_ptr = find_proc_in_kernel_dlls(b"BuildIoRingReadFile\0")?;
+            let w_ptr = find_proc_in_kernel_dlls(b"BuildIoRingWriteFile\0")?;
+            let s_ptr = find_proc_in_kernel_dlls(b"SubmitIoRing\0")?;
+            let p_ptr = find_proc_in_kernel_dlls(b"PopIoRingCompletion\0")?;
+
+            // SAFETY: Les 4 pointeurs proviennent de `GetProcAddress` sur `kernelbase.dll`/`kernel32.dll`
+            // avec les signatures ABI exactes de `ioringapi.h`.
+            unsafe {
+                Some(Self {
+                    build_read: std::mem::transmute::<
+                        unsafe extern "system" fn() -> isize,
+                        BuildIoRingReadFileFn,
+                    >(r_ptr),
+                    build_write: std::mem::transmute::<
+                        unsafe extern "system" fn() -> isize,
+                        BuildIoRingWriteFileFn,
+                    >(w_ptr),
+                    submit: std::mem::transmute::<
+                        unsafe extern "system" fn() -> isize,
+                        SubmitIoRingFn,
+                    >(s_ptr),
+                    pop_completion: std::mem::transmute::<
+                        unsafe extern "system" fn() -> isize,
+                        PopIoRingCompletionFn,
+                    >(p_ptr),
+                })
+            }
+        })
+        .as_ref()
+    }
+}
+
+#[inline]
+fn ioring_available_for_write() -> bool {
+    IoRingBatchOps::load().is_some()
 }
 
 struct FindHandleGuard(HANDLE);
@@ -1019,6 +1725,25 @@ fn copy_file_with_threshold(
     verify_blake3: bool,
     no_buffering_threshold: u64,
 ) -> CopyResult<(u64, bool)> {
+    let (bytes, nb, _) = copy_file_with_threshold_ex(
+        src,
+        dst,
+        queue_depth,
+        verify_blake3,
+        no_buffering_threshold,
+        false,
+    )?;
+    Ok((bytes, nb))
+}
+
+fn copy_file_with_threshold_ex(
+    src: &Path,
+    dst: &Path,
+    queue_depth: usize,
+    verify_blake3: bool,
+    no_buffering_threshold: u64,
+    prefer_ioring: bool,
+) -> CopyResult<(u64, bool, bool)> {
     let src_ext = to_extended_path(src)?;
     let dst_ext = to_extended_path(dst)?;
 
@@ -1052,11 +1777,12 @@ fn copy_file_with_threshold(
 
     if meta.size >= no_buffering_threshold && meta.size > 0 {
         drop(src_handle);
-        let bytes = copy_file_iocp_known_meta(&entry, queue_depth, verify_blake3, true)?;
-        Ok((bytes, true))
+        let (bytes, used_ioring) =
+            copy_file_large_known_meta(&entry, queue_depth, verify_blake3, true, prefer_ioring)?;
+        Ok((bytes, true, used_ioring))
     } else {
         let bytes = copy_file_buffered_from_handle(&entry, Some(src_handle), verify_blake3)?;
-        Ok((bytes, false))
+        Ok((bytes, false, false))
     }
 }
 
@@ -1065,14 +1791,269 @@ fn copy_file_known_meta(
     queue_depth: usize,
     verify_blake3: bool,
     no_buffering_threshold: u64,
-) -> CopyResult<(u64, bool)> {
+    prefer_ioring: bool,
+) -> CopyResult<(u64, bool, bool)> {
     if entry.meta.size >= no_buffering_threshold && entry.meta.size > 0 {
-        let bytes = copy_file_iocp_known_meta(entry, queue_depth, verify_blake3, true)?;
-        Ok((bytes, true))
+        let (bytes, used_ioring) =
+            copy_file_large_known_meta(entry, queue_depth, verify_blake3, true, prefer_ioring)?;
+        Ok((bytes, true, used_ioring))
     } else {
         let bytes = copy_file_buffered_from_handle(entry, None, verify_blake3)?;
-        Ok((bytes, false))
+        Ok((bytes, false, false))
     }
+}
+
+fn copy_file_large_known_meta(
+    entry: &WorkEntry,
+    queue_depth: usize,
+    verify_blake3: bool,
+    use_no_buffering: bool,
+    prefer_ioring: bool,
+) -> CopyResult<(u64, bool)> {
+    if prefer_ioring {
+        if let Some(bytes) =
+            try_copy_file_ioring_known_meta(entry, queue_depth, verify_blake3, use_no_buffering)?
+        {
+            return Ok((bytes, true));
+        }
+    }
+    let bytes = copy_file_iocp_known_meta(entry, queue_depth, verify_blake3, use_no_buffering)?;
+    Ok((bytes, false))
+}
+
+fn try_copy_file_ioring_known_meta(
+    entry: &WorkEntry,
+    queue_depth: usize,
+    verify_blake3: bool,
+    use_no_buffering: bool,
+) -> CopyResult<Option<u64>> {
+    let Some(ops) = IoRingBatchOps::load() else {
+        return Ok(None);
+    };
+    let batch_depth = queue_depth.clamp(2, 32);
+    let ring = match OwnedIoRing::try_create(batch_depth as u32, (batch_depth * 2) as u32) {
+        Ok(r) => r,
+        Err(WinError::IoRingUnsupported) => return Ok(None),
+        Err(err) => return Err(err.into()),
+    };
+
+    let src_wide = to_wide_null(&entry.src);
+    let dst_wide = to_wide_null(&entry.dst);
+    let tmp_ext = temp_path_for(&entry.dst);
+    let tmp_wide = to_wide_null(&tmp_ext);
+    let file_size = entry.meta.size;
+
+    let io_flags = if use_no_buffering {
+        FILE_FLAG_NO_BUFFERING
+    } else {
+        FILE_FLAG_SEQUENTIAL_SCAN
+    };
+
+    // SAFETY: Ouverture source en lecture pour soumission batch `IoRing`.
+    let raw_src = unsafe {
+        CreateFileW(
+            PCWSTR(src_wide.as_ptr()),
+            GENERIC_READ.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            io_flags,
+            HANDLE::default(),
+        )
+    }
+    .map_err(|e| WinError::from_windows("CreateFileW(src ioring)", e))?;
+    // SAFETY: `raw_src` est un handle valide retourné par `CreateFileW`.
+    let src_handle = unsafe { OwnedHandle::from_raw(raw_src, "CreateFileW(src ioring)")? };
+
+    let tmp_handle = open_tmp_handle(&tmp_wide, io_flags)?;
+    let prealloc_size = if use_no_buffering {
+        round_up_u64(file_size, SECTOR_ALIGNMENT as u64)
+    } else {
+        file_size
+    };
+
+    let run_res = (|| -> CopyResult<Option<blake3::Hash>> {
+        set_end_of_file(&tmp_handle, prealloc_size)?;
+
+        let chunk_bytes = if use_no_buffering {
+            LARGE_CHUNK_BYTES
+        } else {
+            MEDIUM_CHUNK_BYTES
+        };
+        let mut buffers: Vec<AlignedBuffer> = (0..batch_depth)
+            .map(|_| AlignedBuffer::new(chunk_bytes))
+            .collect();
+        let mut hasher = verify_blake3.then(blake3::Hasher::new);
+
+        let src_ref = IORING_HANDLE_REF {
+            Kind: IORING_REF_RAW,
+            Handle: IORING_HANDLE_REF_0 {
+                Handle: src_handle.raw(),
+            },
+        };
+        let dst_ref = IORING_HANDLE_REF {
+            Kind: IORING_REF_RAW,
+            Handle: IORING_HANDLE_REF_0 {
+                Handle: tmp_handle.raw(),
+            },
+        };
+
+        let mut offset: u64 = 0;
+        let mut wave_meta: Vec<(u64, usize, usize)> = Vec::with_capacity(batch_depth);
+
+        while offset < file_size {
+            wave_meta.clear();
+            for (slot_idx, buf) in buffers.iter_mut().enumerate() {
+                if offset >= file_size {
+                    break;
+                }
+                let remaining = (file_size - offset) as usize;
+                let logical_len = remaining.min(buf.len());
+                let req_len = if use_no_buffering {
+                    round_up_usize(logical_len, SECTOR_ALIGNMENT).min(buf.len())
+                } else {
+                    logical_len
+                };
+                let buf_ref = IORING_BUFFER_REF {
+                    Kind: IORING_REF_RAW,
+                    Buffer: IORING_BUFFER_REF_0 {
+                        Address: buf.as_mut_slice().as_mut_ptr().cast::<c_void>(),
+                    },
+                };
+                // SAFETY: `ring.raw()`, `src_ref` et `buf_ref` restent valides jusqu'à complétion de la vague.
+                let hr = unsafe {
+                    (ops.build_read)(
+                        ring.raw(),
+                        src_ref,
+                        buf_ref,
+                        req_len as u32,
+                        offset,
+                        slot_idx,
+                        IOSQE_FLAGS_NONE,
+                    )
+                };
+                if hr < 0 {
+                    return Err(WinError::from_hresult("BuildIoRingReadFile", hr).into());
+                }
+                wave_meta.push((offset, logical_len, req_len));
+                offset = offset.saturating_add(logical_len as u64);
+            }
+
+            let count = wave_meta.len() as u32;
+            // SAFETY: `ring.raw()` est un `HIORING` valide avec `count` SQE de lecture en attente.
+            let hr_sub = unsafe { (ops.submit)(ring.raw(), count, INFINITE, ptr::null_mut()) };
+            if hr_sub < 0 {
+                return Err(WinError::from_hresult("SubmitIoRing(read)", hr_sub).into());
+            }
+
+            for _ in 0..count {
+                // SAFETY: `IORING_CQE` est un POD C zéro-initialisable.
+                let mut cqe: IORING_CQE = unsafe { zeroed() };
+                // SAFETY: `ring.raw()` est valide et `cqe` est un pointeur de sortie valide.
+                let hr_pop = unsafe { (ops.pop_completion)(ring.raw(), &mut cqe) };
+                if hr_pop != 0 {
+                    return Err(WinError::from_hresult("PopIoRingCompletion(read)", hr_pop).into());
+                }
+                if cqe.ResultCode.0 < 0 {
+                    return Err(WinError::from_hresult(
+                        "IoRing read CQE",
+                        cqe.ResultCode.0,
+                    )
+                    .into());
+                }
+            }
+
+            for (slot_idx, &(chunk_off, logical_len, write_len)) in wave_meta.iter().enumerate() {
+                let slice = buffers[slot_idx].as_mut_slice();
+                if let Some(ref mut h) = hasher {
+                    h.update(&slice[..logical_len]);
+                }
+                if use_no_buffering && write_len > logical_len {
+                    slice[logical_len..write_len].fill(0);
+                }
+                let buf_ref = IORING_BUFFER_REF {
+                    Kind: IORING_REF_RAW,
+                    Buffer: IORING_BUFFER_REF_0 {
+                        Address: slice.as_mut_ptr().cast::<c_void>(),
+                    },
+                };
+                // SAFETY: `ring.raw()`, `dst_ref` et `buf_ref` restent valides jusqu'à complétion d'écriture.
+                let hr = unsafe {
+                    (ops.build_write)(
+                        ring.raw(),
+                        dst_ref,
+                        buf_ref,
+                        write_len as u32,
+                        chunk_off,
+                        FILE_WRITE_FLAGS_NONE,
+                        slot_idx,
+                        IOSQE_FLAGS_NONE,
+                    )
+                };
+                if hr < 0 {
+                    return Err(WinError::from_hresult("BuildIoRingWriteFile", hr).into());
+                }
+            }
+
+            // SAFETY: `ring.raw()` est un `HIORING` valide avec `count` SQE d'écriture en attente.
+            let hr_sub_w = unsafe { (ops.submit)(ring.raw(), count, INFINITE, ptr::null_mut()) };
+            if hr_sub_w < 0 {
+                return Err(WinError::from_hresult("SubmitIoRing(write)", hr_sub_w).into());
+            }
+
+            for _ in 0..count {
+                // SAFETY: `IORING_CQE` est un POD C zéro-initialisable.
+                let mut cqe: IORING_CQE = unsafe { zeroed() };
+                // SAFETY: `ring.raw()` est valide et `cqe` est un pointeur de sortie valide.
+                let hr_pop = unsafe { (ops.pop_completion)(ring.raw(), &mut cqe) };
+                if hr_pop != 0 {
+                    return Err(WinError::from_hresult("PopIoRingCompletion(write)", hr_pop).into());
+                }
+                if cqe.ResultCode.0 < 0 {
+                    return Err(WinError::from_hresult(
+                        "IoRing write CQE",
+                        cqe.ResultCode.0,
+                    )
+                    .into());
+                }
+            }
+        }
+
+        Ok(hasher.map(|h| h.finalize()))
+    })();
+
+    let in_flight_src_hash = match run_res {
+        Ok(h) => h,
+        Err(err) => {
+            drop(tmp_handle);
+            let _ = fs::remove_file(&tmp_ext);
+            return Err(err);
+        }
+    };
+
+    if use_no_buffering && prealloc_size != file_size {
+        if let Err(err) = set_end_of_file(&tmp_handle, file_size) {
+            drop(tmp_handle);
+            let _ = fs::remove_file(&tmp_ext);
+            return Err(err);
+        }
+    }
+
+    drop(src_handle);
+    commit_tmp_to_dst(
+        tmp_handle,
+        &tmp_ext,
+        &tmp_wide,
+        &entry.dst,
+        &dst_wide,
+        &entry.meta,
+    )?;
+
+    if verify_blake3 {
+        verify_dst_hash(&entry.src, &entry.dst, in_flight_src_hash)?;
+    }
+
+    Ok(Some(file_size))
 }
 
 fn copy_file_buffered_from_handle(
@@ -1330,37 +2311,63 @@ fn copy_staged_slice_to_dst(
     Ok(data.len() as u64)
 }
 
+fn read_entry_into_slice(entry: &WorkEntry, dst_slice: &mut [u8]) -> CopyResult<usize> {
+    if dst_slice.is_empty() {
+        return Ok(0);
+    }
+    let src_wide = to_wide_null(&entry.src);
+    // SAFETY: `src_wide` est NUL-terminé; lecture séquentielle sans concurrence disque.
+    let raw_src = unsafe {
+        CreateFileW(
+            PCWSTR(src_wide.as_ptr()),
+            GENERIC_READ.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_SEQUENTIAL_SCAN,
+            HANDLE::default(),
+        )
+    }
+    .map_err(|e| WinError::from_windows("CreateFileW(src stage)", e))?;
+    // SAFETY: `raw_src` est un handle valide retourné par `CreateFileW`.
+    let src_handle = unsafe { OwnedHandle::from_raw(raw_src, "CreateFileW(src stage)")? };
+    read_exact_sync(&src_handle, dst_slice)
+}
+
 fn run_hdd_ram_staged_waves(
     items: &[WorkEntry],
     pool: &rayon::ThreadPool,
     verify_blake3: bool,
     files_copied: &AtomicU64,
     bytes_copied: &AtomicU64,
-) -> CopyResult<()> {
+) -> CopyResult<bool> {
     if items.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
 
     let ram_budget = query_ram_staging_budget();
     let total_bytes: u64 = items.iter().map(|e| e.meta.size).sum();
+    let align_overhead = items.len().saturating_mul(SECTOR_ALIGNMENT);
     let slab_cap = usize::try_from(total_bytes)
         .unwrap_or(ram_budget)
-        .min(ram_budget);
-    let mut slab = StagingSlab::new(slab_cap);
+        .saturating_add(align_overhead)
+        .clamp(SECTOR_ALIGNMENT, ram_budget);
+    let mut slab = StagingSlab::allocate(slab_cap)?;
+    let used_large_pages = slab.used_large_pages();
 
     let mut cursor = 0usize;
     let mut wave: Vec<(usize, usize, usize)> = Vec::new();
 
     while cursor < items.len() {
         wave.clear();
-        let mut slab_offset = 0usize;
+        slab.reset();
 
         // Phase 1: Lecture purement séquentielle (1 seul thread, 0 écriture disque) pour éliminer les seeks HDD.
         while cursor < items.len() {
             let entry = &items[cursor];
             let file_len = usize::try_from(entry.meta.size).unwrap_or(usize::MAX);
 
-            if file_len > slab.len() {
+            if file_len > slab.capacity() {
                 if !wave.is_empty() {
                     break;
                 }
@@ -1371,38 +2378,11 @@ fn run_hdd_ram_staged_waves(
                 continue;
             }
 
-            if slab_offset.saturating_add(file_len) > slab.len() {
+            let Some((off, dst_slice)) = slab.alloc_slice_mut(file_len) else {
                 break;
-            }
-
-            let actual_len = if file_len == 0 {
-                0
-            } else {
-                let src_wide = to_wide_null(&entry.src);
-                // SAFETY: `src_wide` est NUL-terminé; lecture séquentielle sans concurrence disque.
-                let raw_src = unsafe {
-                    CreateFileW(
-                        PCWSTR(src_wide.as_ptr()),
-                        GENERIC_READ.0,
-                        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                        None,
-                        OPEN_EXISTING,
-                        FILE_FLAG_SEQUENTIAL_SCAN,
-                        HANDLE::default(),
-                    )
-                }
-                .map_err(|e| WinError::from_windows("CreateFileW(src stage)", e))?;
-                // SAFETY: `raw_src` est un handle valide.
-                let src_handle =
-                    unsafe { OwnedHandle::from_raw(raw_src, "CreateFileW(src stage)")? };
-                read_exact_sync(
-                    &src_handle,
-                    &mut slab.as_mut_slice()[slab_offset..slab_offset + file_len],
-                )?
             };
-
-            wave.push((cursor, slab_offset, actual_len));
-            slab_offset += actual_len;
+            let actual_len = read_entry_into_slice(entry, dst_slice)?;
+            wave.push((cursor, off, actual_len));
             cursor += 1;
         }
 
@@ -1411,12 +2391,14 @@ fn run_hdd_ram_staged_waves(
         }
 
         // Phase 2: Rafale d'écritures parallèles depuis la RAM vers le Windows Cache Manager (0 lecture disque).
-        let slab_view = slab.as_slice();
         pool.install(|| -> CopyResult<()> {
             wave.par_iter()
                 .try_for_each(|&(idx, off, len)| -> CopyResult<()> {
-                    let copied =
-                        copy_staged_slice_to_dst(&items[idx], &slab_view[off..off + len], verify_blake3)?;
+                    let copied = copy_staged_slice_to_dst(
+                        &items[idx],
+                        slab.slice(off, len),
+                        verify_blake3,
+                    )?;
                     files_copied.fetch_add(1, Ordering::Relaxed);
                     bytes_copied.fetch_add(copied, Ordering::Relaxed);
                     Ok(())
@@ -1424,7 +2406,7 @@ fn run_hdd_ram_staged_waves(
         })?;
     }
 
-    Ok(())
+    Ok(used_large_pages)
 }
 
 fn collect_tree_fast_win32(
@@ -1717,6 +2699,7 @@ fn run_iocp_transfer(
 
 pub fn copy_path(src: &Path, dst: &Path, cfg: &CopyConfig) -> CopyResult<CopyReport> {
     let start = Instant::now();
+    let src_profile = detect_storage_profile(src);
     let profile = detect_storage_profile(dst);
     let workers = cfg.workers.unwrap_or(profile.recommended_workers).max(1);
     let queue_depth = cfg
@@ -1725,14 +2708,26 @@ pub fn copy_path(src: &Path, dst: &Path, cfg: &CopyConfig) -> CopyResult<CopyRep
         .clamp(1, 64);
 
     let src_ext = to_extended_path(src)?;
+    let dst_ext = to_extended_path(dst)?;
     let meta = fs::metadata(&src_ext).map_err(|source| CopyError::Io {
         path: src.display().to_string(),
         source,
     })?;
 
+    let is_same_disk = detect_disk_topology(&src_ext, &dst_ext).is_same_physical_disk();
+    let prefer_ioring = (cfg.use_ioring || profile.ioring_available) && ioring_available_for_write();
+    let sync_opts = SyncCheckOptions {
+        verify_blake3: cfg.verify_sync_hash,
+        mtime_tolerance_100ns: cfg.mtime_tolerance_100ns,
+    };
+
     let files_copied = AtomicU64::new(0);
+    let files_skipped = AtomicU64::new(0);
     let bytes_copied = AtomicU64::new(0);
     let no_buffering_files = AtomicU64::new(0);
+    let ioring_used = AtomicBool::new(false);
+    let mut large_pages_used = false;
+    let mut cross_disk_double_buffered = false;
 
     // Garantit `no_buffering_files == 1` pour >= NO_BUFFERING_THRESHOLD sur NVMe et en mode `verify_blake3`,
     // tout en gardant les fichiers 1-64 MiB dans le moteur RAM-staged sur HDD/VHDX sans verify.
@@ -1747,20 +2742,27 @@ pub fn copy_path(src: &Path, dst: &Path, cfg: &CopyConfig) -> CopyResult<CopyRep
     };
 
     if meta.is_file() {
-        let (bytes, nb) = copy_file_with_threshold(
-            src,
-            dst,
-            queue_depth,
-            cfg.verify_blake3,
-            no_buffering_threshold,
-        )?;
-        files_copied.store(1, Ordering::Relaxed);
-        bytes_copied.store(bytes, Ordering::Relaxed);
-        if nb {
-            no_buffering_files.store(1, Ordering::Relaxed);
+        if cfg.sync && should_skip_sync(&src_ext, &dst_ext, sync_opts)? {
+            files_skipped.store(1, Ordering::Relaxed);
+        } else {
+            let (bytes, nb, used_ir) = copy_file_with_threshold_ex(
+                src,
+                dst,
+                queue_depth,
+                cfg.verify_blake3,
+                no_buffering_threshold,
+                prefer_ioring,
+            )?;
+            files_copied.store(1, Ordering::Relaxed);
+            bytes_copied.store(bytes, Ordering::Relaxed);
+            if nb {
+                no_buffering_files.store(1, Ordering::Relaxed);
+            }
+            if used_ir {
+                ioring_used.store(true, Ordering::Relaxed);
+            }
         }
     } else if meta.is_dir() {
-        let dst_ext = to_extended_path(dst)?;
         let mut dirs: Vec<PathBuf> = Vec::new();
         let mut entries: Vec<WorkEntry> = Vec::new();
         let mut fallback_items: Vec<(PathBuf, PathBuf)> = Vec::new();
@@ -1791,22 +2793,56 @@ pub fn copy_path(src: &Path, dst: &Path, cfg: &CopyConfig) -> CopyResult<CopyRep
                 fallback_items
                     .par_iter()
                     .try_for_each(|(s, d)| -> CopyResult<()> {
-                        let (bytes, nb) = copy_file_with_threshold(
+                        if cfg.sync && should_skip_sync(s, d, sync_opts)? {
+                            files_skipped.fetch_add(1, Ordering::Relaxed);
+                            return Ok(());
+                        }
+                        let (bytes, nb, used_ir) = copy_file_with_threshold_ex(
                             s,
                             d,
                             per_file_qd,
                             cfg.verify_blake3,
                             no_buffering_threshold,
+                            prefer_ioring,
                         )?;
                         files_copied.fetch_add(1, Ordering::Relaxed);
                         bytes_copied.fetch_add(bytes, Ordering::Relaxed);
                         if nb {
                             no_buffering_files.fetch_add(1, Ordering::Relaxed);
                         }
+                        if used_ir {
+                            ioring_used.store(true, Ordering::Relaxed);
+                        }
                         Ok(())
                     })
             })?;
         } else {
+            let entries = if cfg.sync {
+                pool.install(|| -> CopyResult<Vec<WorkEntry>> {
+                    entries
+                        .into_par_iter()
+                        .filter_map(|entry| {
+                            match should_skip_sync_with_src_meta(
+                                &entry.src,
+                                &entry.dst,
+                                entry.meta.size,
+                                entry.meta.write,
+                                sync_opts,
+                            ) {
+                                Ok(true) => {
+                                    files_skipped.fetch_add(1, Ordering::Relaxed);
+                                    None
+                                }
+                                Ok(false) => Some(Ok(entry)),
+                                Err(err) => Some(Err(err)),
+                            }
+                        })
+                        .collect()
+                })?
+            } else {
+                entries
+            };
+
             let mut buffered_items: Vec<WorkEntry> = Vec::new();
             let mut large_nb_items: Vec<WorkEntry> = Vec::new();
             for entry in entries {
@@ -1817,68 +2853,115 @@ pub fn copy_path(src: &Path, dst: &Path, cfg: &CopyConfig) -> CopyResult<CopyRep
                 }
             }
 
-            let is_seek_sensitive = matches!(profile.kind, StorageKind::Hdd | StorageKind::Unknown);
+            let is_seek_sensitive = matches!(profile.kind, StorageKind::Hdd | StorageKind::Unknown)
+                || matches!(src_profile.kind, StorageKind::Hdd | StorageKind::Unknown);
 
-            if is_seek_sensitive {
-                run_hdd_ram_staged_waves(
+            if !is_same_disk && !buffered_items.is_empty() {
+                cross_disk_double_buffered = true;
+                let ram_budget = query_ram_staging_budget();
+                let lp_used = run_cross_disk_double_buffered_waves(
+                    buffered_items,
+                    ram_budget,
+                    &pool,
+                    |e| e.meta.size,
+                    read_entry_into_slice,
+                    |e, bytes| {
+                        let copied = copy_staged_slice_to_dst(e, bytes, cfg.verify_blake3)?;
+                        files_copied.fetch_add(1, Ordering::Relaxed);
+                        bytes_copied.fetch_add(copied, Ordering::Relaxed);
+                        Ok(())
+                    },
+                    |e| {
+                        let copied = copy_file_buffered_from_handle(e, None, cfg.verify_blake3)?;
+                        files_copied.fetch_add(1, Ordering::Relaxed);
+                        bytes_copied.fetch_add(copied, Ordering::Relaxed);
+                        Ok(())
+                    },
+                )?;
+                large_pages_used |= lp_used;
+            } else if is_seek_sensitive {
+                let lp_used = run_hdd_ram_staged_waves(
                     &buffered_items,
                     &pool,
                     cfg.verify_blake3,
                     &files_copied,
                     &bytes_copied,
                 )?;
-
-                for entry in &large_nb_items {
-                    let copied = copy_file_iocp_known_meta(
-                        entry,
-                        queue_depth,
-                        cfg.verify_blake3,
-                        true,
-                    )?;
-                    files_copied.fetch_add(1, Ordering::Relaxed);
-                    bytes_copied.fetch_add(copied, Ordering::Relaxed);
-                    no_buffering_files.fetch_add(1, Ordering::Relaxed);
-                }
+                large_pages_used |= lp_used;
             } else {
-                let per_file_qd = if large_nb_items.len() > workers {
+                let per_file_qd = if buffered_items.len() > workers {
                     (queue_depth / workers).clamp(4, 16)
                 } else {
                     queue_depth
                 };
-
                 pool.install(|| -> CopyResult<()> {
                     buffered_items
                         .par_iter()
                         .try_for_each(|entry| -> CopyResult<()> {
-                            let (bytes, nb) = copy_file_known_meta(
+                            let (bytes, nb, used_ir) = copy_file_known_meta(
                                 entry,
                                 per_file_qd,
                                 cfg.verify_blake3,
                                 no_buffering_threshold,
+                                prefer_ioring,
                             )?;
                             files_copied.fetch_add(1, Ordering::Relaxed);
                             bytes_copied.fetch_add(bytes, Ordering::Relaxed);
                             if nb {
                                 no_buffering_files.fetch_add(1, Ordering::Relaxed);
                             }
-                            Ok(())
-                        })?;
-
-                    large_nb_items
-                        .par_iter()
-                        .try_for_each(|entry| -> CopyResult<()> {
-                            let bytes = copy_file_iocp_known_meta(
-                                entry,
-                                per_file_qd,
-                                cfg.verify_blake3,
-                                true,
-                            )?;
-                            files_copied.fetch_add(1, Ordering::Relaxed);
-                            bytes_copied.fetch_add(bytes, Ordering::Relaxed);
-                            no_buffering_files.fetch_add(1, Ordering::Relaxed);
+                            if used_ir {
+                                ioring_used.store(true, Ordering::Relaxed);
+                            }
                             Ok(())
                         })
                 })?;
+            }
+
+            if !large_nb_items.is_empty() {
+                if is_seek_sensitive && is_same_disk {
+                    for entry in &large_nb_items {
+                        let (copied, used_ir) = copy_file_large_known_meta(
+                            entry,
+                            queue_depth,
+                            cfg.verify_blake3,
+                            true,
+                            prefer_ioring,
+                        )?;
+                        files_copied.fetch_add(1, Ordering::Relaxed);
+                        bytes_copied.fetch_add(copied, Ordering::Relaxed);
+                        no_buffering_files.fetch_add(1, Ordering::Relaxed);
+                        if used_ir {
+                            ioring_used.store(true, Ordering::Relaxed);
+                        }
+                    }
+                } else {
+                    let per_file_qd = if large_nb_items.len() > workers {
+                        (queue_depth / workers).clamp(4, 16)
+                    } else {
+                        queue_depth
+                    };
+                    pool.install(|| -> CopyResult<()> {
+                        large_nb_items
+                            .par_iter()
+                            .try_for_each(|entry| -> CopyResult<()> {
+                                let (bytes, used_ir) = copy_file_large_known_meta(
+                                    entry,
+                                    per_file_qd,
+                                    cfg.verify_blake3,
+                                    true,
+                                    prefer_ioring,
+                                )?;
+                                files_copied.fetch_add(1, Ordering::Relaxed);
+                                bytes_copied.fetch_add(bytes, Ordering::Relaxed);
+                                no_buffering_files.fetch_add(1, Ordering::Relaxed);
+                                if used_ir {
+                                    ioring_used.store(true, Ordering::Relaxed);
+                                }
+                                Ok(())
+                            })
+                    })?;
+                }
             }
         }
     } else {
@@ -1899,10 +2982,13 @@ pub fn copy_path(src: &Path, dst: &Path, cfg: &CopyConfig) -> CopyResult<CopyRep
         0.0
     };
 
-    let engine = if profile.ioring_available {
-        "iocp-overlapped (ioring-detected)".to_string()
-    } else {
-        "iocp-overlapped (win10)".to_string()
+    let used_ioring = ioring_used.load(Ordering::Relaxed);
+    let engine = match (used_ioring, cross_disk_double_buffered, profile.ioring_available) {
+        (true, true, _) => "ioring+cross-disk-double-buffer".to_string(),
+        (true, false, _) => "ioring-batched".to_string(),
+        (false, true, _) => "iocp+cross-disk-double-buffer".to_string(),
+        (false, false, true) => "iocp-overlapped (ioring-detected)".to_string(),
+        (false, false, false) => "iocp-overlapped (win10)".to_string(),
     };
 
     Ok(CopyReport {
@@ -1911,9 +2997,13 @@ pub fn copy_path(src: &Path, dst: &Path, cfg: &CopyConfig) -> CopyResult<CopyRep
         workers_used: workers,
         queue_depth_used: queue_depth,
         files_copied: total_files,
+        files_skipped: files_skipped.load(Ordering::Relaxed),
         bytes_copied: total_bytes,
         no_buffering_files: no_buffering_files.load(Ordering::Relaxed),
         verified_blake3: cfg.verify_blake3,
+        same_physical_disk: is_same_disk,
+        large_pages_used,
+        ioring_used: used_ioring,
         elapsed_ms: elapsed_secs * 1000.0,
         throughput_mib_s,
         files_per_sec,
@@ -2169,9 +3259,11 @@ mod tests {
             verify_blake3: true,
             workers: Some(2),
             queue_depth: Some(4),
+            ..Default::default()
         };
         let report = copy_path(&src_dir, &dst_dir, &cfg).expect("copy_path must succeed");
         assert_eq!(report.files_copied, 3);
+        assert_eq!(report.files_skipped, 0);
         assert_eq!(report.no_buffering_files, 1);
         assert_eq!(report.bytes_copied, (small_data.len() + large_data.len()) as u64);
 
@@ -2244,5 +3336,246 @@ mod tests {
 
         let ext_root = to_extended_path(&root).unwrap();
         let _ = fs::remove_dir_all(&ext_root);
+    }
+
+    #[test]
+    fn volume_disk_extents_and_same_physical_disk_on_temp_dir() {
+        let root = make_temp_dir("disk_extents");
+        let src = root.join("src");
+        let nonexistent_dst = root.join("does_not_exist_yet").join("dst");
+        fs::create_dir_all(&src).unwrap();
+
+        let src_disks = volume_disk_extents(&src).expect("temp dir should resolve disk extents");
+        assert!(!src_disks.is_empty(), "volume should have >= 1 physical disk");
+
+        let dst_disks =
+            volume_disk_extents(&nonexistent_dst).expect("ancestor resolution must find disk extents");
+        assert_eq!(src_disks, dst_disks);
+        assert!(same_physical_disk(&src, &nonexistent_dst));
+        assert!(matches!(
+            detect_disk_topology(&src, &nonexistent_dst),
+            DiskTopology::SamePhysicalDisk { .. }
+        ));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn staging_slab_allocates_slices_and_falls_back_cleanly() {
+        let mut slab = StagingSlab::allocate(16 * 1024).expect("slab allocation must succeed");
+        assert!(slab.capacity() >= 16 * 1024);
+        assert_eq!(slab.remaining(), slab.capacity());
+
+        let (off1, s1) = slab.alloc_slice_mut(100).expect("first slice fits");
+        assert_eq!(off1, 0);
+        s1.fill(0xAA);
+
+        let (off2, s2) = slab.alloc_slice_mut(200).expect("second slice fits");
+        assert_eq!(off2, SECTOR_ALIGNMENT);
+        s2.fill(0xBB);
+
+        assert_eq!(slab.slice(off1, 100)[0], 0xAA);
+        assert_eq!(slab.slice(off2, 200)[199], 0xBB);
+
+        slab.reset();
+        assert_eq!(slab.remaining(), slab.capacity());
+        // Sur Win10/11 sans privilège SeLockMemoryPrivilege, large_pages vaut false (repli 4 KiB).
+        let _ = slab.used_large_pages();
+
+        let _ = slab.alloc_slice_mut(slab.capacity() + 1).is_none();
+        assert!(slab.alloc_slice_mut(slab.capacity() + 1).is_none());
+    }
+
+    #[test]
+    fn sync_skips_identical_and_updates_when_size_mtime_or_hash_differs() {
+        let root = make_temp_dir("sync_mode");
+        let src_dir = root.join("src");
+        let dst_dir = root.join("dst");
+        fs::create_dir_all(&src_dir).unwrap();
+
+        let a_src = src_dir.join("alpha.bin");
+        let b_src = src_dir.join("beta.bin");
+        fs::write(&a_src, b"alpha-payload-1234").unwrap();
+        fs::write(&b_src, b"beta-payload-5678").unwrap();
+
+        let sync_cfg = CopyConfig {
+            sync: true,
+            workers: Some(2),
+            queue_depth: Some(4),
+            ..Default::default()
+        };
+
+        // 1) Copie initiale: rien n'est sauté.
+        let r1 = copy_path(&src_dir, &dst_dir, &sync_cfg).expect("initial sync copy");
+        assert_eq!(r1.files_copied, 2);
+        assert_eq!(r1.files_skipped, 0);
+
+        // 2) Deuxième passe sans modification: tout est sauté.
+        let r2 = copy_path(&src_dir, &dst_dir, &sync_cfg).expect("second sync pass");
+        assert_eq!(r2.files_copied, 0);
+        assert_eq!(r2.files_skipped, 2);
+        assert!(should_skip_sync(&a_src, &dst_dir.join("alpha.bin"), SyncCheckOptions::default()).unwrap());
+
+        // 3) Modification de taille sur alpha.bin -> seul alpha.bin est recopié.
+        fs::write(&a_src, b"alpha-payload-1234-extended").unwrap();
+        let r3 = copy_path(&src_dir, &dst_dir, &sync_cfg).expect("size change sync pass");
+        assert_eq!(r3.files_copied, 1);
+        assert_eq!(r3.files_skipped, 1);
+        assert_eq!(
+            fs::read(dst_dir.join("alpha.bin")).unwrap(),
+            b"alpha-payload-1234-extended"
+        );
+
+        // 4) Modification du contenu de beta.bin en conservant EXACTEMENT la même taille et le même mtime.
+        let orig_mtime = fs::metadata(&b_src).unwrap().modified().unwrap();
+        fs::write(&b_src, b"BETA-PAYLOAD-5678").unwrap();
+        OpenOptions::new()
+            .write(true)
+            .open(&b_src)
+            .unwrap()
+            .set_modified(orig_mtime)
+            .unwrap();
+
+        // Sans vérification BLAKE3, taille + mtime identiques -> sauté.
+        let r4 = copy_path(&src_dir, &dst_dir, &sync_cfg).expect("metadata-only sync pass");
+        assert_eq!(r4.files_copied, 0);
+        assert_eq!(r4.files_skipped, 2);
+
+        // Avec `--verify-sync-hash`, la divergence BLAKE3 force la mise à jour de beta.bin.
+        let hash_sync_cfg = CopyConfig {
+            sync: true,
+            verify_sync_hash: true,
+            workers: Some(2),
+            queue_depth: Some(4),
+            ..Default::default()
+        };
+        let r5 = copy_path(&src_dir, &dst_dir, &hash_sync_cfg).expect("hash-verified sync pass");
+        assert_eq!(r5.files_copied, 1);
+        assert_eq!(r5.files_skipped, 1);
+        assert_eq!(fs::read(dst_dir.join("beta.bin")).unwrap(), b"BETA-PAYLOAD-5678");
+
+        // 5) Modification du mtime uniquement (même taille, même contenu) -> re-copié.
+        let bumped_mtime = orig_mtime + std::time::Duration::from_secs(5);
+        OpenOptions::new()
+            .write(true)
+            .open(&b_src)
+            .unwrap()
+            .set_modified(bumped_mtime)
+            .unwrap();
+        let r6 = copy_path(&src_dir, &dst_dir, &sync_cfg).expect("mtime change sync pass");
+        assert_eq!(r6.files_copied, 1);
+        assert_eq!(r6.files_skipped, 1);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cross_disk_double_buffered_waves_transfers_multi_wave_and_oversized() {
+        let root = make_temp_dir("double_buffer");
+        let src_dir = root.join("src");
+        let dst_dir = root.join("dst");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&dst_dir).unwrap();
+
+        let mut entries = Vec::new();
+        for i in 0..6u32 {
+            let size = if i == 3 { 12_000 } else { 3_000 };
+            let payload: Vec<u8> = (0..size).map(|k| ((k + i as usize) & 0xFF) as u8).collect();
+            let s = src_dir.join(format!("f_{i}.bin"));
+            let d = dst_dir.join(format!("f_{i}.bin"));
+            fs::write(&s, &payload).unwrap();
+            // SAFETY: `WIN32_FILE_ATTRIBUTE_DATA` est un POD C zéro-initialisable.
+            let mut attr_data: WIN32_FILE_ATTRIBUTE_DATA = unsafe { zeroed() };
+            let s_wide = to_wide_null(to_extended_path(&s).unwrap());
+            // SAFETY: `s_wide` est NUL-terminé; `attr_data` correspond à `GetFileExInfoStandard`.
+            unsafe {
+                GetFileAttributesExW(
+                    PCWSTR(s_wide.as_ptr()),
+                    GetFileExInfoStandard,
+                    (&mut attr_data as *mut WIN32_FILE_ATTRIBUTE_DATA).cast::<c_void>(),
+                )
+            }
+            .unwrap();
+            entries.push(WorkEntry {
+                src: to_extended_path(&s).unwrap(),
+                dst: to_extended_path(&d).unwrap(),
+                meta: SourceFileMeta {
+                    size: size as u64,
+                    attrs: attr_data.dwFileAttributes,
+                    creation: attr_data.ftCreationTime,
+                    access: attr_data.ftLastAccessTime,
+                    write: attr_data.ftLastWriteTime,
+                },
+            });
+        }
+
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
+        let copied_files = AtomicU64::new(0);
+        let copied_bytes = AtomicU64::new(0);
+
+        // Budget total 16 KiB -> 2 slabs de 8 KiB: force plusieurs vagues + 1 fichier oversized (12_000 > 8_192).
+        run_cross_disk_double_buffered_waves(
+            entries,
+            16 * 1024,
+            &pool,
+            |e| e.meta.size,
+            read_entry_into_slice,
+            |e, bytes| {
+                let n = copy_staged_slice_to_dst(e, bytes, true)?;
+                copied_files.fetch_add(1, Ordering::Relaxed);
+                copied_bytes.fetch_add(n, Ordering::Relaxed);
+                Ok(())
+            },
+            |e| {
+                let n = copy_file_buffered_from_handle(e, None, true)?;
+                copied_files.fetch_add(1, Ordering::Relaxed);
+                copied_bytes.fetch_add(n, Ordering::Relaxed);
+                Ok(())
+            },
+        )
+        .expect("double-buffered waves must succeed");
+
+        assert_eq!(copied_files.load(Ordering::Relaxed), 6);
+        assert_eq!(copied_bytes.load(Ordering::Relaxed), 5 * 3_000 + 12_000);
+        for i in 0..6u32 {
+            assert_eq!(
+                hash_file_blake3(&src_dir.join(format!("f_{i}.bin"))).unwrap(),
+                hash_file_blake3(&dst_dir.join(format!("f_{i}.bin"))).unwrap()
+            );
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ioring_flag_falls_back_gracefully_without_runtime_errors() {
+        let root = make_temp_dir("ioring_fallback");
+        let src_dir = root.join("src");
+        let dst_dir = root.join("dst");
+        fs::create_dir_all(&src_dir).unwrap();
+
+        let large_size = (NO_BUFFERING_THRESHOLD as usize) + 513;
+        let large_data: Vec<u8> = (0..large_size)
+            .map(|i| ((i.wrapping_mul(29) ^ (i >> 5)) & 0xFF) as u8)
+            .collect();
+        fs::write(src_dir.join("payload.bin"), &large_data).unwrap();
+
+        let cfg = CopyConfig {
+            verify_blake3: true,
+            use_ioring: true,
+            workers: Some(2),
+            queue_depth: Some(4),
+            ..Default::default()
+        };
+        let report = copy_path(&src_dir, &dst_dir, &cfg).expect("copy with use_ioring must succeed");
+        assert_eq!(report.files_copied, 1);
+        assert_eq!(report.bytes_copied, large_size as u64);
+        assert_eq!(report.ioring_used, supports_ioring_write());
+        assert_eq!(
+            hash_file_blake3(&src_dir.join("payload.bin")).unwrap(),
+            hash_file_blake3(&dst_dir.join("payload.bin")).unwrap()
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

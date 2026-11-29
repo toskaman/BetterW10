@@ -3,7 +3,7 @@
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{BufWriter, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 use std::time::Duration;
@@ -11,9 +11,9 @@ use std::time::Duration;
 use clap::{Parser, Subcommand};
 use mimalloc::MiMalloc;
 use ntfs_index::{
-    build_initial_index, parse_volume_letter, run_named_pipe_server, run_usn_watch_loop,
-    send_pipe_request, wake_named_pipe_server, IndexResult, PipeRequest, PipeResponse,
-    DEFAULT_PIPE_NAME,
+    load_or_build_index, parse_volume_letter, parse_volume_list, run_usn_watch_loop,
+    send_pipe_request, wake_named_pipe_server, IndexResult, MultiVolumeIndex, PipeRequest,
+    PipeResponse, PipeServer, DEFAULT_PIPE_NAME,
 };
 use win_safe::{collect_self_metrics, detect_runtime_capabilities};
 use windows_service::define_windows_service;
@@ -47,6 +47,14 @@ enum Commands {
         #[arg(short, long, default_value = "C")]
         volume: String,
 
+        /// Liste de volumes NTFS séparés par virgules (ex: C,D). Remplace `--volume` si fourni.
+        #[arg(long, value_delimiter = ',')]
+        volumes: Vec<String>,
+
+        /// Dossier optionnel de persistance des snapshots binaires (`ntfs-index-<VOL>.snap`).
+        #[arg(long)]
+        snapshot_dir: Option<PathBuf>,
+
         /// Filtre optionnel par sous-chaîne.
         #[arg(short, long)]
         pattern: Option<String>,
@@ -69,6 +77,14 @@ enum Commands {
         /// Lettre du volume NTFS (ex: C, D).
         #[arg(short, long, default_value = "C")]
         volume: String,
+
+        /// Liste de volumes NTFS séparés par virgules (ex: C,D). Remplace `--volume` si fourni.
+        #[arg(long, value_delimiter = ',')]
+        volumes: Vec<String>,
+
+        /// Dossier optionnel de persistance des snapshots binaires (`ntfs-index-<VOL>.snap`).
+        #[arg(long)]
+        snapshot_dir: Option<PathBuf>,
 
         /// Nom du Named Pipe local.
         #[arg(long, default_value = DEFAULT_PIPE_NAME)]
@@ -112,6 +128,14 @@ enum Commands {
         #[arg(short, long, default_value = "C")]
         volume: String,
 
+        /// Liste de volumes NTFS séparés par virgules (ex: C,D). Remplace `--volume` si fourni.
+        #[arg(long, value_delimiter = ',')]
+        volumes: Vec<String>,
+
+        /// Dossier optionnel de persistance des snapshots binaires (`ntfs-index-<VOL>.snap`).
+        #[arg(long)]
+        snapshot_dir: Option<PathBuf>,
+
         /// Nom du Named Pipe local.
         #[arg(long, default_value = DEFAULT_PIPE_NAME)]
         pipe: String,
@@ -124,7 +148,8 @@ enum Commands {
 
 #[derive(Debug, Clone)]
 struct ServiceConfig {
-    volume: char,
+    volumes: Vec<char>,
+    snapshot_dir: Option<PathBuf>,
     pipe: String,
     poll_ms: u64,
 }
@@ -133,21 +158,45 @@ static SERVICE_CONFIG: OnceLock<ServiceConfig> = OnceLock::new();
 
 define_windows_service!(ffi_service_main, windows_service_main);
 
+fn resolve_volumes(volume: &str, volumes: &[String]) -> IndexResult<Vec<char>> {
+    if volumes.is_empty() {
+        Ok(vec![parse_volume_letter(volume)?])
+    } else {
+        parse_volume_list(&volumes.join(","))
+    }
+}
+
+fn snapshot_path_for(dir: Option<&Path>, letter: char) -> Option<PathBuf> {
+    dir.map(|d| d.join(format!("ntfs-index-{}.snap", letter.to_ascii_uppercase())))
+}
+
 fn main() {
     let cli = Cli::parse();
     let result = match cli.command {
         Commands::Scan {
             volume,
+            volumes,
+            snapshot_dir,
             pattern,
             limit,
             dump,
             json,
-        } => cmd_scan(&volume, pattern.as_deref(), limit, dump.as_deref(), json),
+        } => cmd_scan(
+            &volume,
+            &volumes,
+            snapshot_dir.as_deref(),
+            pattern.as_deref(),
+            limit,
+            dump.as_deref(),
+            json,
+        ),
         Commands::Watch {
             volume,
+            volumes,
+            snapshot_dir,
             pipe,
             poll_ms,
-        } => cmd_watch(&volume, &pipe, poll_ms),
+        } => cmd_watch(&volume, &volumes, snapshot_dir, &pipe, poll_ms),
         Commands::Query {
             pipe,
             pattern,
@@ -158,9 +207,11 @@ fn main() {
         } => cmd_query(&pipe, &pattern, limit, stats, dump, json),
         Commands::Service {
             volume,
+            volumes,
+            snapshot_dir,
             pipe,
             poll_ms,
-        } => cmd_service(&volume, &pipe, poll_ms),
+        } => cmd_service(&volume, &volumes, snapshot_dir, &pipe, poll_ms),
     };
 
     if let Err(err) = result {
@@ -171,19 +222,33 @@ fn main() {
 
 fn cmd_scan(
     volume: &str,
+    volumes: &[String],
+    snapshot_dir: Option<&Path>,
     pattern: Option<&str>,
     limit: usize,
-    dump: Option<&std::path::Path>,
+    dump: Option<&Path>,
     json: bool,
 ) -> IndexResult<()> {
-    let letter = parse_volume_letter(volume)?;
-    let (_vol_handle, index) = build_initial_index(letter)?;
-    let stats = index.stats();
+    let letters = resolve_volumes(volume, volumes)?;
+    let mut multi = MultiVolumeIndex::new();
+    let mut _handles = Vec::with_capacity(letters.len());
+
+    for &letter in &letters {
+        let snap = snapshot_path_for(snapshot_dir, letter);
+        let (handle, index) = load_or_build_index(letter, snap.as_deref())?;
+        if let Some(ref p) = snap {
+            let _ = index.save_snapshot(p);
+        }
+        _handles.push(handle);
+        multi.add_volume(index);
+    }
+
+    let stats = multi.stats()?;
     let self_metrics = collect_self_metrics()?;
     let caps = detect_runtime_capabilities();
 
     if let Some(dump_path) = dump {
-        let paths = index.export_all_paths(None);
+        let paths = multi.export_all_paths(None)?;
         let file = File::create(dump_path)?;
         let mut writer = BufWriter::new(file);
         for p in &paths {
@@ -192,7 +257,10 @@ fn cmd_scan(
         writer.flush()?;
     }
 
-    let hits = pattern.map(|pat| index.query(pat, limit));
+    let hits = match pattern {
+        Some(pat) => Some(multi.query(pat, limit)?),
+        None => None,
+    };
 
     if json {
         let out = serde_json::json!({
@@ -222,45 +290,78 @@ fn cmd_scan(
     Ok(())
 }
 
-fn cmd_watch(volume: &str, pipe: &str, poll_ms: u64) -> IndexResult<()> {
-    let letter = parse_volume_letter(volume)?;
+fn cmd_watch(
+    volume: &str,
+    volumes: &[String],
+    snapshot_dir: Option<PathBuf>,
+    pipe: &str,
+    poll_ms: u64,
+) -> IndexResult<()> {
+    let letters = resolve_volumes(volume, volumes)?;
     let stop_flag = Arc::new(AtomicBool::new(false));
-    run_daemon(letter, pipe.to_string(), poll_ms, stop_flag)
+    run_daemon(letters, snapshot_dir, pipe.to_string(), poll_ms, stop_flag)
 }
 
 fn run_daemon(
-    volume_letter: char,
+    volume_letters: Vec<char>,
+    snapshot_dir: Option<PathBuf>,
     pipe_name: String,
     poll_ms: u64,
     stop_flag: Arc<AtomicBool>,
 ) -> IndexResult<()> {
-    let (vol_handle, index) = build_initial_index(volume_letter)?;
-    let stats = index.stats();
-    eprintln!(
-        "[ntfs-index] Ready on {} ({} entries in {:.2} ms), listening on {}",
-        stats.volume, stats.entry_count, stats.initial_scan_ms, pipe_name
-    );
+    let mut multi = MultiVolumeIndex::new();
+    let mut watch_threads = Vec::with_capacity(volume_letters.len());
+    let poll_interval = Duration::from_millis(poll_ms.max(5));
 
-    let shared_index = Arc::new(RwLock::new(index));
+    for &letter in &volume_letters {
+        let snap = snapshot_path_for(snapshot_dir.as_deref(), letter);
+        let (vol_handle, index) = load_or_build_index(letter, snap.as_deref())?;
+        let stats = index.stats();
+        eprintln!(
+            "[ntfs-index] Ready on {} ({} entries in {:.2} ms)",
+            stats.volume, stats.entry_count, stats.initial_scan_ms
+        );
 
-    let watch_index = Arc::clone(&shared_index);
-    let watch_stop = Arc::clone(&stop_flag);
-    let watch_thread = std::thread::Builder::new()
-        .name("usn-watcher".to_string())
-        .spawn(move || {
-            if let Err(err) = run_usn_watch_loop(
-                vol_handle,
-                watch_index,
-                watch_stop,
-                Duration::from_millis(poll_ms.max(5)),
-            ) {
-                eprintln!("[ntfs-index] USN watcher stopped with error: {err}");
-            }
-        })?;
+        let shared_vol = Arc::new(RwLock::new(index));
+        multi.add_shared_volume(Arc::clone(&shared_vol));
 
-    let server_res = run_named_pipe_server(&pipe_name, shared_index, Arc::clone(&stop_flag));
+        let watch_stop = Arc::clone(&stop_flag);
+        let handle = std::thread::Builder::new()
+            .name(format!("usn-watcher-{letter}"))
+            .spawn(move || {
+                if let Err(err) = run_usn_watch_loop(vol_handle, shared_vol, watch_stop, poll_interval) {
+                    eprintln!("[ntfs-index] USN watcher ({letter}:) stopped with error: {err}");
+                }
+            })?;
+        watch_threads.push(handle);
+    }
+
+    let multi = Arc::new(multi);
+    eprintln!("[ntfs-index] Listening on {pipe_name}");
+    let server_res = PipeServer::new(&pipe_name).serve(Arc::clone(&multi), Arc::clone(&stop_flag));
+
     stop_flag.store(true, Ordering::Release);
-    let _ = watch_thread.join();
+    for th in watch_threads {
+        let _ = th.join();
+    }
+
+    if let Some(ref dir) = snapshot_dir {
+        for &letter in &volume_letters {
+            if let Some(shared) = multi.get_shared_volume(letter) {
+                if let Ok(guard) = shared.read() {
+                    if let Some(path) = snapshot_path_for(Some(dir.as_path()), letter) {
+                        if let Err(err) = guard.save_snapshot(&path) {
+                            eprintln!(
+                                "[ntfs-index] warning: failed to save snapshot {}: {err}",
+                                path.display()
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     server_res
 }
 
@@ -312,10 +413,17 @@ fn cmd_query(
     Ok(())
 }
 
-fn cmd_service(volume: &str, pipe: &str, poll_ms: u64) -> IndexResult<()> {
-    let letter = parse_volume_letter(volume)?;
+fn cmd_service(
+    volume: &str,
+    volumes: &[String],
+    snapshot_dir: Option<PathBuf>,
+    pipe: &str,
+    poll_ms: u64,
+) -> IndexResult<()> {
+    let letters = resolve_volumes(volume, volumes)?;
     let _ = SERVICE_CONFIG.set(ServiceConfig {
-        volume: letter,
+        volumes: letters,
+        snapshot_dir,
         pipe: pipe.to_string(),
         poll_ms,
     });
@@ -327,7 +435,8 @@ fn cmd_service(volume: &str, pipe: &str, poll_ms: u64) -> IndexResult<()> {
 
 fn windows_service_main(_arguments: Vec<OsString>) {
     let cfg = SERVICE_CONFIG.get().cloned().unwrap_or(ServiceConfig {
-        volume: 'C',
+        volumes: vec!['C'],
+        snapshot_dir: None,
         pipe: DEFAULT_PIPE_NAME.to_string(),
         poll_ms: 50,
     });
@@ -371,7 +480,13 @@ fn windows_service_main(_arguments: Vec<OsString>) {
         process_id: None,
     });
 
-    let exit_code = match run_daemon(cfg.volume, cfg.pipe, cfg.poll_ms, stop_flag) {
+    let exit_code = match run_daemon(
+        cfg.volumes,
+        cfg.snapshot_dir,
+        cfg.pipe,
+        cfg.poll_ms,
+        stop_flag,
+    ) {
         Ok(()) => ServiceExitCode::Win32(0),
         Err(_) => ServiceExitCode::ServiceSpecific(1),
     };
@@ -385,4 +500,36 @@ fn windows_service_main(_arguments: Vec<OsString>) {
         wait_hint: Duration::default(),
         process_id: None,
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_parses_multi_volumes_flag() {
+        let cli = Cli::try_parse_from([
+            "ntfs-index",
+            "watch",
+            "--volumes",
+            "C,D",
+            "--snapshot-dir",
+            r"C:\Temp\snaps",
+        ])
+        .expect("CLI parse must succeed");
+
+        match cli.command {
+            Commands::Watch {
+                volume,
+                volumes,
+                snapshot_dir,
+                ..
+            } => {
+                let resolved = resolve_volumes(&volume, &volumes).expect("resolve_volumes");
+                assert_eq!(resolved, vec!['C', 'D']);
+                assert_eq!(snapshot_dir, Some(PathBuf::from(r"C:\Temp\snaps")));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
 }

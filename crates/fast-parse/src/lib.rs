@@ -7,19 +7,26 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+use aho_corasick::AhoCorasick;
 use evtx::EvtxParser;
 use memchr::memmem;
 use memmap2::Mmap;
 use rayon::prelude::*;
+use regex::bytes::Regex;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use win_safe::{has_avx2, WinError};
 use windows::Win32::Storage::FileSystem::{
     FILE_FLAG_SEQUENTIAL_SCAN, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
 };
+use windows::Win32::System::Memory::{PrefetchVirtualMemory, WIN32_MEMORY_RANGE_ENTRY};
+use windows::Win32::System::Threading::GetCurrentProcess;
 
 const PARALLEL_CHUNK_BYTES: usize = 4 * 1024 * 1024;
 const STREAM_CHUNK_BYTES: usize = 2 * 1024 * 1024;
+const PREFETCH_THRESHOLD_BYTES: usize = 1024 * 1024;
+const MAX_LINE_PREVIEW_BYTES: usize = 160;
+const MAX_CONTEXT_LINE_BYTES: usize = 512;
 const EVTX_MAGIC: &[u8; 8] = b"ElfFile\0";
 const EVTX_MIN_HEADER_BYTES: usize = 4096;
 
@@ -37,6 +44,16 @@ pub enum ParseError {
 
     #[error("Empty search pattern is not allowed")]
     EmptyPattern,
+
+    #[error("Invalid regex pattern '{pattern}': {source}")]
+    InvalidRegex {
+        pattern: String,
+        #[source]
+        source: regex::Error,
+    },
+
+    #[error("Multi-pattern automaton build failed: {0}")]
+    MultiPatternBuild(String),
 
     #[error("Corrupted or invalid EVTX data: {0}")]
     CorruptEvtx(String),
@@ -130,6 +147,30 @@ impl SafeFileBuffer {
             Self::Empty => BufferAccessMode::Empty,
         }
     }
+
+    /// Issues an OS `PrefetchVirtualMemory` paging hint for large `MmapZeroCopy` buffers.
+    pub fn prefetch_if_large(&self, min_bytes: usize) -> bool {
+        match self {
+            Self::Mapped { mmap, .. } if mmap.len() >= min_bytes => {
+                prefetch_virtual_memory_hint(mmap.as_ref())
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Advises Windows memory manager to prefetch the given byte range; errors/unsupported OS are ignored.
+pub fn prefetch_virtual_memory_hint(bytes: &[u8]) -> bool {
+    if bytes.is_empty() {
+        return false;
+    }
+    let entry = WIN32_MEMORY_RANGE_ENTRY {
+        VirtualAddress: bytes.as_ptr().cast_mut().cast(),
+        NumberOfBytes: bytes.len(),
+    };
+    // SAFETY: `GetCurrentProcess()` returns a valid process pseudo-handle, and `entry` covers
+    // the live readable byte slice `bytes` for the duration of this synchronous Win32 hint call.
+    unsafe { PrefetchVirtualMemory(GetCurrentProcess(), &[entry], 0) }.is_ok()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -138,6 +179,8 @@ pub enum SearchEngine {
     Avx2,
     Memchr,
     Scalar,
+    AhoCorasick,
+    Regex,
 }
 
 #[inline]
@@ -322,7 +365,9 @@ pub fn find_all_offsets(haystack: &[u8], needle: &[u8], engine: SearchEngine) ->
             }
             find_all_offsets_memchr(haystack, needle)
         }
-        SearchEngine::Memchr => find_all_offsets_memchr(haystack, needle),
+        SearchEngine::Memchr | SearchEngine::AhoCorasick | SearchEngine::Regex => {
+            find_all_offsets_memchr(haystack, needle)
+        }
         SearchEngine::Scalar => find_all_offsets_scalar(haystack, needle),
     }
 }
@@ -525,6 +570,7 @@ pub fn search_path(
         .par_iter()
         .map(|file_path| {
             let buf = SafeFileBuffer::open(file_path)?;
+            let _ = prefetch_mapped_file(&buf);
             let mode = buf.mode();
             let bytes = buf.as_bytes();
             let offsets = search_bytes_parallel(bytes, needle, engine);
@@ -873,6 +919,550 @@ fn collect_files_rec(
         }
     }
     Ok(())
+}
+
+// ============================================================================
+// Prefetching, Multi-Pattern (Aho-Corasick), Regex & Line/Context Extraction
+// ============================================================================
+
+/// Issues `PrefetchVirtualMemory` for large `MmapZeroCopy` buffers (`>= 1 MiB`).
+/// Gracefully returns `false` on small buffers, snapshot copies, or OS error.
+#[inline]
+pub fn prefetch_mapped_file(buf: &SafeFileBuffer) -> bool {
+    buf.prefetch_if_large(PREFETCH_THRESHOLD_BYTES)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MultiMatch {
+    pub offset: usize,
+    pub len: usize,
+    pub pattern_index: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegexMatch {
+    pub offset: usize,
+    pub len: usize,
+}
+
+/// Multi-pattern SIMD search using `aho_corasick::AhoCorasick` (Teddy / DFA prefilter).
+pub fn search_multi_bytes(haystack: &[u8], patterns: &[&[u8]]) -> ParseResult<Vec<MultiMatch>> {
+    if patterns.is_empty() || patterns.iter().any(|p| p.is_empty()) {
+        return Err(ParseError::EmptyPattern);
+    }
+    let ac = AhoCorasick::new(patterns)
+        .map_err(|e| ParseError::MultiPatternBuild(e.to_string()))?;
+    Ok(search_multi_compiled(haystack, &ac))
+}
+
+/// Searches `haystack` with a precompiled `AhoCorasick` automaton.
+pub fn search_multi_compiled(haystack: &[u8], ac: &AhoCorasick) -> Vec<MultiMatch> {
+    if haystack.is_empty() {
+        return Vec::new();
+    }
+    ac.find_iter(haystack)
+        .map(|m| MultiMatch {
+            offset: m.start(),
+            len: m.end() - m.start(),
+            pattern_index: m.pattern().as_usize(),
+        })
+        .collect()
+}
+
+/// Byte-level regex search using `regex::bytes::Regex` (SIMD literal prefilter).
+pub fn search_regex_bytes(haystack: &[u8], pattern: &str) -> ParseResult<Vec<RegexMatch>> {
+    if pattern.is_empty() {
+        return Err(ParseError::EmptyPattern);
+    }
+    let re = Regex::new(pattern).map_err(|source| ParseError::InvalidRegex {
+        pattern: pattern.to_owned(),
+        source,
+    })?;
+    Ok(search_regex_compiled(haystack, &re))
+}
+
+/// Searches `haystack` with a precompiled `regex::bytes::Regex`.
+pub fn search_regex_compiled(haystack: &[u8], re: &Regex) -> Vec<RegexMatch> {
+    if haystack.is_empty() {
+        return Vec::new();
+    }
+    re.find_iter(haystack)
+        .map(|m| RegexMatch {
+            offset: m.start(),
+            len: m.end() - m.start(),
+        })
+        .collect()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ContextHit {
+    pub file: String,
+    pub offset: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line_number: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pattern_index: Option<usize>,
+    pub line_preview: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub context_before: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub context_after: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AdvancedSearchReport {
+    pub path: String,
+    pub query: String,
+    pub engine: SearchEngine,
+    pub files_scanned: usize,
+    pub bytes_scanned: u64,
+    pub mmap_files: usize,
+    pub snapshot_files: usize,
+    pub total_matches: usize,
+    pub elapsed_ms: f64,
+    pub throughput_gib_s: f64,
+    pub hits: Vec<ContextHit>,
+}
+
+#[derive(Debug, Clone)]
+pub enum SearchQuery {
+    Literal(String),
+    Multi(Vec<String>),
+    Regex(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct SearchOptions {
+    pub count_only: bool,
+    pub max_hits: usize,
+    pub show_lines: bool,
+    pub context_lines: usize,
+}
+
+impl Default for SearchOptions {
+    fn default() -> Self {
+        Self {
+            count_only: false,
+            max_hits: 100,
+            show_lines: false,
+            context_lines: 0,
+        }
+    }
+}
+
+fn clean_line_slice(raw: &[u8], max_bytes: usize) -> String {
+    let trimmed = raw.strip_suffix(b"\r").unwrap_or(raw);
+    let clamped = &trimmed[..trimmed.len().min(max_bytes)];
+    String::from_utf8_lossy(clamped).into_owned()
+}
+
+/// Extracts `N` lines strictly before `line_start` (in chronological order) via SIMD `memrchr`.
+fn extract_context_before(bytes: &[u8], line_start: usize, count: usize) -> Vec<String> {
+    if count == 0 || line_start == 0 {
+        return Vec::new();
+    }
+    let mut lines = Vec::with_capacity(count);
+    let mut cursor = line_start;
+    for _ in 0..count {
+        if cursor == 0 {
+            break;
+        }
+        // `cursor` points immediately after a `'\n'`.
+        let prev_end = cursor - 1;
+        let prev_start = memchr::memrchr(b'\n', &bytes[..prev_end]).map_or(0, |p| p + 1);
+        lines.push(clean_line_slice(&bytes[prev_start..prev_end], MAX_CONTEXT_LINE_BYTES));
+        cursor = prev_start;
+    }
+    lines.reverse();
+    lines
+}
+
+/// Extracts `N` lines strictly after `line_end` via SIMD `memchr`.
+fn extract_context_after(bytes: &[u8], line_end: usize, count: usize) -> Vec<String> {
+    if count == 0 || line_end >= bytes.len() {
+        return Vec::new();
+    }
+    let mut lines = Vec::with_capacity(count);
+    let mut cursor = line_end;
+    for _ in 0..count {
+        // `cursor` points at `'\n'`.
+        let next_start = cursor + 1;
+        if next_start >= bytes.len() {
+            break;
+        }
+        let next_end = memchr::memchr(b'\n', &bytes[next_start..])
+            .map_or(bytes.len(), |rel| next_start + rel);
+        lines.push(clean_line_slice(&bytes[next_start..next_end], MAX_CONTEXT_LINE_BYTES));
+        cursor = next_end;
+    }
+    lines
+}
+
+/// Single-pass `memchr` line-number + `-C` context extractor over sorted `(offset, pattern_idx)` hits.
+/// Only invoked when `show_lines` or `context_lines > 0` or preview extraction is requested.
+pub fn build_context_hits(
+    file_label: &str,
+    bytes: &[u8],
+    matches: &[(usize, Option<usize>)],
+    max_hits: usize,
+    show_lines: bool,
+    context_lines: usize,
+) -> Vec<ContextHit> {
+    if max_hits == 0 || matches.is_empty() {
+        return Vec::new();
+    }
+
+    let need_line_no = show_lines || context_lines > 0;
+    let take_n = matches.len().min(max_hits);
+    let mut out = Vec::with_capacity(take_n);
+
+    let mut current_line: usize = 1;
+    let mut last_counted_pos: usize = 0;
+
+    for &(offset, pattern_index) in matches.iter().take(take_n) {
+        let clamped_off = offset.min(bytes.len());
+
+        let line_number = if need_line_no {
+            if clamped_off >= last_counted_pos {
+                current_line +=
+                    memchr::memchr_iter(b'\n', &bytes[last_counted_pos..clamped_off]).count();
+            } else {
+                current_line = 1 + memchr::memchr_iter(b'\n', &bytes[..clamped_off]).count();
+            }
+            last_counted_pos = clamped_off;
+            Some(current_line)
+        } else {
+            None
+        };
+
+        let line_start = memchr::memrchr(b'\n', &bytes[..clamped_off]).map_or(0, |p| p + 1);
+        let line_end = memchr::memchr(b'\n', &bytes[clamped_off..])
+            .map_or(bytes.len(), |rel| clamped_off + rel);
+
+        let preview_limit = if context_lines > 0 {
+            MAX_CONTEXT_LINE_BYTES
+        } else {
+            MAX_LINE_PREVIEW_BYTES
+        };
+        let line_preview = clean_line_slice(&bytes[line_start..line_end], preview_limit);
+        let context_before = extract_context_before(bytes, line_start, context_lines);
+        let context_after = extract_context_after(bytes, line_end, context_lines);
+
+        out.push(ContextHit {
+            file: file_label.to_owned(),
+            offset: clamped_off,
+            line_number,
+            pattern_index,
+            line_preview,
+            context_before,
+            context_after,
+        });
+    }
+
+    out
+}
+
+/// Unified high-speed search supporting literal, multi-pattern (`AhoCorasick`), and `Regex`,
+/// with optional 1-based `--lines` and `-C/--context <N>` extraction.
+/// Preserves the zero-alloc streaming fast path for literal `--count-only`.
+pub fn search_path_with_options(
+    path: &Path,
+    query: &SearchQuery,
+    opts: &SearchOptions,
+) -> ParseResult<AdvancedSearchReport> {
+    let start = Instant::now();
+
+    enum CompiledQuery {
+        Literal {
+            bytes: Vec<u8>,
+            engine: SearchEngine,
+            label: String,
+        },
+        Multi {
+            ac: AhoCorasick,
+            label: String,
+        },
+        Regex {
+            re: Regex,
+            label: String,
+        },
+    }
+
+    let compiled = match query {
+        SearchQuery::Literal(pat) => {
+            if pat.is_empty() {
+                return Err(ParseError::EmptyPattern);
+            }
+            CompiledQuery::Literal {
+                bytes: pat.as_bytes().to_vec(),
+                engine: best_search_engine(),
+                label: pat.clone(),
+            }
+        }
+        SearchQuery::Multi(pats) => {
+            if pats.is_empty() || pats.iter().any(String::is_empty) {
+                return Err(ParseError::EmptyPattern);
+            }
+            let ac = AhoCorasick::new(pats)
+                .map_err(|e| ParseError::MultiPatternBuild(e.to_string()))?;
+            CompiledQuery::Multi {
+                ac,
+                label: pats.join(","),
+            }
+        }
+        SearchQuery::Regex(expr) => {
+            if expr.is_empty() {
+                return Err(ParseError::EmptyPattern);
+            }
+            let re = Regex::new(expr).map_err(|source| ParseError::InvalidRegex {
+                pattern: expr.clone(),
+                source,
+            })?;
+            CompiledQuery::Regex {
+                re,
+                label: expr.clone(),
+            }
+        }
+    };
+
+    let files = collect_target_files(path, None)?;
+
+    // Preserve untouched zero-alloc streaming fast path for literal `--count-only`.
+    if opts.count_only || opts.max_hits == 0 {
+        if let CompiledQuery::Literal {
+            ref bytes,
+            engine,
+            ref label,
+        } = compiled
+        {
+            let (bytes_scanned, snapshot_files, total_matches) =
+                count_matches_streaming(&files, bytes, STREAM_CHUNK_BYTES)?;
+            let elapsed_secs = start.elapsed().as_secs_f64();
+            let throughput_gib_s = if elapsed_secs > 0.0 {
+                (bytes_scanned as f64 / (1024.0 * 1024.0 * 1024.0)) / elapsed_secs
+            } else {
+                0.0
+            };
+            return Ok(AdvancedSearchReport {
+                path: path.display().to_string(),
+                query: label.clone(),
+                engine,
+                files_scanned: files.len(),
+                bytes_scanned,
+                mmap_files: 0,
+                snapshot_files,
+                total_matches,
+                elapsed_ms: elapsed_secs * 1000.0,
+                throughput_gib_s,
+                hits: Vec::new(),
+            });
+        }
+    }
+
+    let (engine, query_label) = match &compiled {
+        CompiledQuery::Literal { engine, label, .. } => (*engine, label.clone()),
+        CompiledQuery::Multi { label, .. } => (SearchEngine::AhoCorasick, label.clone()),
+        CompiledQuery::Regex { label, .. } => (SearchEngine::Regex, label.clone()),
+    };
+
+    type BatchOut = Vec<ParseResult<(u64, BufferAccessMode, usize, Vec<ContextHit>)>>;
+    let per_file: BatchOut = files
+        .par_iter()
+        .map(|file_path| {
+            let buf = SafeFileBuffer::open(file_path)?;
+            let _ = prefetch_mapped_file(&buf);
+            let mode = buf.mode();
+            let bytes = buf.as_bytes();
+
+            let raw_matches: Vec<(usize, Option<usize>)> = match &compiled {
+                CompiledQuery::Literal {
+                    bytes: needle,
+                    engine,
+                    ..
+                } => search_bytes_parallel(bytes, needle, *engine)
+                    .into_iter()
+                    .map(|off| (off, None))
+                    .collect(),
+                CompiledQuery::Multi { ac, .. } => search_multi_compiled(bytes, ac)
+                    .into_iter()
+                    .map(|m| (m.offset, Some(m.pattern_index)))
+                    .collect(),
+                CompiledQuery::Regex { re, .. } => search_regex_compiled(bytes, re)
+                    .into_iter()
+                    .map(|m| (m.offset, None))
+                    .collect(),
+            };
+
+            let match_count = raw_matches.len();
+            let hits = if opts.count_only || opts.max_hits == 0 {
+                Vec::new()
+            } else {
+                let file_str = file_path.display().to_string();
+                build_context_hits(
+                    &file_str,
+                    bytes,
+                    &raw_matches,
+                    opts.max_hits,
+                    opts.show_lines,
+                    opts.context_lines,
+                )
+            };
+
+            Ok((bytes.len() as u64, mode, match_count, hits))
+        })
+        .collect();
+
+    let mut bytes_scanned = 0u64;
+    let mut mmap_files = 0usize;
+    let mut snapshot_files = 0usize;
+    let mut total_matches = 0usize;
+    let mut hits = Vec::new();
+
+    for res in per_file {
+        let (b, mode, count, mut file_hits) = res?;
+        bytes_scanned = bytes_scanned.saturating_add(b);
+        match mode {
+            BufferAccessMode::MmapZeroCopy => mmap_files += 1,
+            BufferAccessMode::SnapshotCopy => snapshot_files += 1,
+            BufferAccessMode::Empty => {}
+        }
+        total_matches = total_matches.saturating_add(count);
+        if !opts.count_only && hits.len() < opts.max_hits {
+            let rem = opts.max_hits - hits.len();
+            file_hits.truncate(rem);
+            hits.append(&mut file_hits);
+        }
+    }
+
+    let elapsed_secs = start.elapsed().as_secs_f64();
+    let throughput_gib_s = if elapsed_secs > 0.0 {
+        (bytes_scanned as f64 / (1024.0 * 1024.0 * 1024.0)) / elapsed_secs
+    } else {
+        0.0
+    };
+
+    Ok(AdvancedSearchReport {
+        path: path.display().to_string(),
+        query: query_label,
+        engine,
+        files_scanned: files.len(),
+        bytes_scanned,
+        mmap_files,
+        snapshot_files,
+        total_matches,
+        elapsed_ms: elapsed_secs * 1000.0,
+        throughput_gib_s,
+        hits,
+    })
+}
+
+#[cfg(test)]
+mod upgraded_tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn test_line_numbers_and_context_crlf_edges() {
+        let data = b"alpha\r\nbeta target one\r\ngamma\r\ndelta target two\r\nepsilon\r\n";
+        let offsets: Vec<(usize, Option<usize>)> =
+            find_all_offsets_memchr(data, b"target")
+                .into_iter()
+                .map(|o| (o, None))
+                .collect();
+        assert_eq!(offsets.len(), 2);
+
+        let hits = build_context_hits("sample.log", data, &offsets, 10, true, 1);
+        assert_eq!(hits.len(), 2);
+
+        assert_eq!(hits[0].line_number, Some(2));
+        assert_eq!(hits[0].line_preview, "beta target one");
+        assert_eq!(hits[0].context_before, vec!["alpha"]);
+        assert_eq!(hits[0].context_after, vec!["gamma"]);
+
+        assert_eq!(hits[1].line_number, Some(4));
+        assert_eq!(hits[1].line_preview, "delta target two");
+        assert_eq!(hits[1].context_before, vec!["gamma"]);
+        assert_eq!(hits[1].context_after, vec!["epsilon"]);
+
+        // When show_lines=false and context_lines=0, line_number is omitted (not computed).
+        let no_lines = build_context_hits("sample.log", data, &offsets, 10, false, 0);
+        assert_eq!(no_lines[0].line_number, None);
+        assert!(no_lines[0].context_before.is_empty());
+        assert!(no_lines[0].context_after.is_empty());
+    }
+
+    #[test]
+    fn test_search_multi_bytes_and_regex_bytes() {
+        let log = b"2026-11-29 ERROR disk=0 latency=42ms\n2026-11-29 WARN retry=3\n2026-11-29 FATAL crash\n";
+        let multi = search_multi_bytes(log, &[b"ERROR", b"FATAL", b"WARN"]).expect("multi");
+        assert_eq!(multi.len(), 3);
+        assert_eq!(multi[0].pattern_index, 0);
+        assert_eq!(multi[1].pattern_index, 2);
+        assert_eq!(multi[2].pattern_index, 1);
+
+        let re_hits = search_regex_bytes(log, r"latency=\d+ms|retry=\d+").expect("regex");
+        assert_eq!(re_hits.len(), 2);
+        assert_eq!(&log[re_hits[0].offset..re_hits[0].offset + re_hits[0].len], b"latency=42ms");
+        assert_eq!(&log[re_hits[1].offset..re_hits[1].offset + re_hits[1].len], b"retry=3");
+
+        assert!(search_multi_bytes(log, &[]).is_err());
+        assert!(search_regex_bytes(log, "[invalid").is_err());
+    }
+
+    #[test]
+    fn test_prefetch_mapped_file_and_options_e2e() {
+        let dir = std::env::temp_dir().join(format!("fast_parse_test_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let fpath = dir.join("big_test.log");
+        {
+            let mut f = File::create(&fpath).expect("create test file");
+            let line = b"2026-11-29 INFO steady payload line 0123456789abcdef\n";
+            // Write ~1.2 MiB so `PREFETCH_THRESHOLD_BYTES` (1 MiB) is triggered.
+            for i in 0..24_000 {
+                if i == 100 || i == 20_000 {
+                    f.write_all(b"2026-11-29 CRITICAL needle_hit_here\n").expect("write");
+                } else {
+                    f.write_all(line).expect("write");
+                }
+            }
+        }
+
+        let buf = SafeFileBuffer::open(&fpath).expect("open");
+        // Must never panic regardless of OS prefetch support.
+        let _prefetched = prefetch_mapped_file(&buf);
+        drop(buf);
+
+        let report = search_path_with_options(
+            &fpath,
+            &SearchQuery::Multi(vec!["CRITICAL".to_owned(), "needle_hit_here".to_owned()]),
+            &SearchOptions {
+                count_only: false,
+                max_hits: 10,
+                show_lines: true,
+                context_lines: 1,
+            },
+        )
+        .expect("multi search");
+        assert_eq!(report.total_matches, 4);
+        assert_eq!(report.hits[0].line_number, Some(101));
+        assert_eq!(report.hits[0].context_before.len(), 1);
+        assert_eq!(report.hits[0].context_after.len(), 1);
+
+        // Count-only literal fast path still returns exact count with 0 hits materialized.
+        let count_rep = search_path_with_options(
+            &fpath,
+            &SearchQuery::Literal("CRITICAL".to_owned()),
+            &SearchOptions {
+                count_only: true,
+                ..Default::default()
+            },
+        )
+        .expect("count_only");
+        assert_eq!(count_rep.total_matches, 2);
+        assert!(count_rep.hits.is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
 
 #[cfg(test)]

@@ -1,5 +1,9 @@
 #![cfg(windows)]
 
+pub mod control;
+pub mod handles;
+pub mod tui;
+
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
 use std::ptr;
@@ -7,6 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use win_safe::{
@@ -28,13 +33,26 @@ use windows::Win32::System::Performance::{
     PdhOpenQueryW, PDH_FMT_COUNTERVALUE, PDH_FMT_DOUBLE,
 };
 
+pub use control::{
+    kill_process, query_process_cycle_time, resume_process, set_process_priority, suspend_process,
+    validate_target_pid, ProcessPriority, CRITICAL_SYSTEM_MAX_PID,
+};
+pub use handles::{
+    parse_extended_handle_information, query_process_handles, HandleEntry, HandleQueryReport,
+    ProcessHandleSummary,
+};
+pub use tui::{
+    is_interactive_console, render_tui_frame, run_tui, sort_and_filter_processes, SortColumn,
+    TuiConfig, TuiState,
+};
+
 type PdhQueryHandle = isize;
 type PdhCounterHandle = isize;
 
 pub const ETW_SESSION_NAME: &str = "WinTurboTelemetryEtw";
 
 const SYSTEM_PROCESS_INFORMATION_CLASS: u32 = 5;
-const STATUS_INFO_LENGTH_MISMATCH: i32 = -1073741820; // 0xC0000004
+pub(crate) const STATUS_INFO_LENGTH_MISMATCH: i32 = -1073741820; // 0xC0000004
 const ETW_CONTROL_CODE_ENABLE_PROVIDER: u32 = 1;
 const ETW_TRACE_LEVEL_INFORMATION: u8 = 4;
 
@@ -57,13 +75,25 @@ pub enum TelemetryError {
     #[error("Failed to resolve symbol '{0}' from ntdll.dll")]
     MissingSymbol(&'static str),
 
+    #[error("Refused protected target PID {pid}: {reason}")]
+    ProtectedProcess { pid: u32, reason: &'static str },
+
+    #[error("Invalid buffer: {context}")]
+    InvalidBuffer { context: &'static str },
+
+    #[error("Invalid input: {0}")]
+    InvalidInput(String),
+
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+
     #[error("JSON serialization error: {0}")]
     Json(#[from] serde_json::Error),
 }
 
 pub type TelemetryResult<T> = Result<T, TelemetryError>;
 
-type NtQuerySystemInformationFn =
+pub(crate) type NtQuerySystemInformationFn =
     unsafe extern "system" fn(u32, *mut c_void, u32, *mut u32) -> i32;
 
 #[repr(C)]
@@ -114,7 +144,7 @@ struct SystemProcessInformationAbi {
     other_transfer_count: i64,
 }
 
-fn load_nt_query_system_information() -> TelemetryResult<NtQuerySystemInformationFn> {
+pub(crate) fn load_nt_query_system_information() -> TelemetryResult<NtQuerySystemInformationFn> {
     let wide = to_wide_null("ntdll.dll");
     // SAFETY: `ntdll.dll` est toujours chargé dans tout processus Windows et `wide` est NUL-terminé.
     let module = unsafe { GetModuleHandleW(PCWSTR(wide.as_ptr())) }
@@ -148,6 +178,12 @@ pub struct ProcessEntry {
     pub kernel_time_100ns: u64,
     pub read_bytes: u64,
     pub write_bytes: u64,
+    pub cycle_time: u64,
+    pub create_time_100ns: i64,
+    pub cpu_pct: f64,
+    pub read_bytes_per_sec: f64,
+    pub write_bytes_per_sec: f64,
+    pub io_bytes_per_sec: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -160,13 +196,102 @@ pub struct SystemSnapshot {
     pub total_handles: u64,
     pub total_working_set_bytes: u64,
     pub total_private_working_set_bytes: u64,
+    pub total_io_bytes_per_sec: f64,
+    pub logical_cpus: usize,
     pub pdh: Option<PdhSample>,
     pub top_processes: Vec<ProcessEntry>,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct PrevProcessSample {
+    create_time_100ns: i64,
+    cpu_time_100ns: u64,
+    read_bytes: u64,
+    write_bytes: u64,
+}
+
+impl PrevProcessSample {
+    fn from_entry(entry: &ProcessEntry) -> Self {
+        Self {
+            create_time_100ns: entry.create_time_100ns,
+            cpu_time_100ns: entry.user_time_100ns.saturating_add(entry.kernel_time_100ns),
+            read_bytes: entry.read_bytes,
+            write_bytes: entry.write_bytes,
+        }
+    }
+}
+
+fn apply_delta_to_entry(
+    entry: &mut ProcessEntry,
+    prev: Option<&PrevProcessSample>,
+    elapsed_secs: f64,
+    logical_cpus: usize,
+) {
+    if elapsed_secs <= 0.0 {
+        entry.cpu_pct = 0.0;
+        entry.read_bytes_per_sec = 0.0;
+        entry.write_bytes_per_sec = 0.0;
+        entry.io_bytes_per_sec = 0.0;
+        return;
+    }
+
+    let Some(prev) = prev else {
+        entry.cpu_pct = 0.0;
+        entry.read_bytes_per_sec = 0.0;
+        entry.write_bytes_per_sec = 0.0;
+        entry.io_bytes_per_sec = 0.0;
+        return;
+    };
+
+    // Guard against PID reuse by ensuring process creation timestamp matches.
+    if prev.create_time_100ns != entry.create_time_100ns {
+        entry.cpu_pct = 0.0;
+        entry.read_bytes_per_sec = 0.0;
+        entry.write_bytes_per_sec = 0.0;
+        entry.io_bytes_per_sec = 0.0;
+        return;
+    }
+
+    let curr_cpu_100ns = entry.user_time_100ns.saturating_add(entry.kernel_time_100ns);
+    let delta_cpu_100ns = curr_cpu_100ns.saturating_sub(prev.cpu_time_100ns);
+    let total_capacity_100ns = elapsed_secs * 10_000_000.0 * (logical_cpus.max(1) as f64);
+    entry.cpu_pct = if total_capacity_100ns > 0.0 {
+        ((delta_cpu_100ns as f64) / total_capacity_100ns * 100.0).clamp(0.0, 100.0)
+    } else {
+        0.0
+    };
+
+    let delta_read = entry.read_bytes.saturating_sub(prev.read_bytes);
+    let delta_write = entry.write_bytes.saturating_sub(prev.write_bytes);
+    entry.read_bytes_per_sec = (delta_read as f64) / elapsed_secs;
+    entry.write_bytes_per_sec = (delta_write as f64) / elapsed_secs;
+    entry.io_bytes_per_sec = entry.read_bytes_per_sec + entry.write_bytes_per_sec;
+}
+
+/// Computes per-process CPU % and disk I/O bytes/sec deltas between two process snapshots.
+pub fn compute_process_deltas(
+    prev: &[ProcessEntry],
+    curr: &mut [ProcessEntry],
+    elapsed: Duration,
+    logical_cpus: usize,
+) {
+    let elapsed_secs = elapsed.as_secs_f64();
+    let mut prev_map = FxHashMap::with_capacity_and_hasher(prev.len(), Default::default());
+    for p in prev {
+        prev_map.insert(p.pid, PrevProcessSample::from_entry(p));
+    }
+    for entry in curr.iter_mut() {
+        apply_delta_to_entry(entry, prev_map.get(&entry.pid), elapsed_secs, logical_cpus);
+    }
 }
 
 pub struct ProcessQueryScratch {
     buf: Vec<u64>,
     entries: Vec<ProcessEntry>,
+    prev_samples: FxHashMap<u32, PrevProcessSample>,
+    next_samples: FxHashMap<u32, PrevProcessSample>,
+    prev_sample_instant: Option<Instant>,
+    logical_cpus: usize,
 }
 
 impl Default for ProcessQueryScratch {
@@ -178,9 +303,14 @@ impl Default for ProcessQueryScratch {
 impl ProcessQueryScratch {
     pub fn with_capacity(initial_bytes: usize) -> Self {
         let cap_u64 = initial_bytes.max(64).div_ceil(size_of::<u64>());
+        let logical_cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
         Self {
             buf: vec![0u64; cap_u64],
             entries: Vec::with_capacity(256),
+            prev_samples: FxHashMap::with_capacity_and_hasher(256, Default::default()),
+            next_samples: FxHashMap::with_capacity_and_hasher(256, Default::default()),
+            prev_sample_instant: None,
+            logical_cpus,
         }
     }
 }
@@ -233,6 +363,16 @@ fn query_system_processes_internal(
         break;
     }
 
+    let sample_now = if resolve_names {
+        Some(Instant::now())
+    } else {
+        None
+    };
+    let elapsed_secs = match (sample_now, scratch.prev_sample_instant) {
+        (Some(now), Some(prev)) => now.duration_since(prev).as_secs_f64(),
+        _ => 0.0,
+    };
+
     let buf_bytes = std::mem::size_of_val(scratch.buf.as_slice());
     let valid_bytes = if return_len > 0 {
         (return_len as usize).min(buf_bytes)
@@ -243,6 +383,9 @@ fn query_system_processes_internal(
     let base_ptr = scratch.buf.as_ptr().cast::<u8>();
     let mut offset = 0usize;
     scratch.entries.clear();
+    if resolve_names {
+        scratch.next_samples.clear();
+    }
 
     while offset + size_of::<SystemProcessInformationAbi>() <= valid_bytes {
         // SAFETY: `offset` est aligné (garanti par le noyau) et reste dans les bornes de `valid_bytes`.
@@ -267,7 +410,7 @@ fn query_system_processes_internal(
             info.working_set_size as u64
         };
 
-        scratch.entries.push(ProcessEntry {
+        let mut entry = ProcessEntry {
             pid: info.unique_process_id as u32,
             parent_pid: info.inherited_from_unique_process_id as u32,
             name,
@@ -281,7 +424,28 @@ fn query_system_processes_internal(
             kernel_time_100ns: info.kernel_time.max(0) as u64,
             read_bytes: info.read_transfer_count.max(0) as u64,
             write_bytes: info.write_transfer_count.max(0) as u64,
-        });
+            cycle_time: info.cycle_time,
+            create_time_100ns: info.create_time,
+            cpu_pct: 0.0,
+            read_bytes_per_sec: 0.0,
+            write_bytes_per_sec: 0.0,
+            io_bytes_per_sec: 0.0,
+        };
+
+        if resolve_names {
+            let pid = entry.pid;
+            apply_delta_to_entry(
+                &mut entry,
+                scratch.prev_samples.get(&pid),
+                elapsed_secs,
+                scratch.logical_cpus,
+            );
+            scratch
+                .next_samples
+                .insert(pid, PrevProcessSample::from_entry(&entry));
+        }
+
+        scratch.entries.push(entry);
 
         if info.next_entry_offset == 0 {
             break;
@@ -291,6 +455,12 @@ fn query_system_processes_internal(
             break;
         }
         offset = next;
+    }
+
+    if let Some(now) = sample_now {
+        std::mem::swap(&mut scratch.prev_samples, &mut scratch.next_samples);
+        scratch.next_samples.clear();
+        scratch.prev_sample_instant = Some(now);
     }
 
     Ok((&mut scratch.entries, retries))
@@ -583,12 +753,14 @@ pub fn capture_snapshot_with_scratch(
     let mut total_handles = 0u64;
     let mut total_ws = 0u64;
     let mut total_private_ws = 0u64;
+    let mut total_io_bps = 0.0f64;
 
     for p in procs.iter() {
         total_threads = total_threads.saturating_add(u64::from(p.threads));
         total_handles = total_handles.saturating_add(u64::from(p.handles));
         total_ws = total_ws.saturating_add(p.working_set_bytes);
         total_private_ws = total_private_ws.saturating_add(p.private_working_set_bytes);
+        total_io_bps += p.io_bytes_per_sec;
     }
 
     let process_count = procs.len();
@@ -613,6 +785,8 @@ pub fn capture_snapshot_with_scratch(
         total_handles,
         total_working_set_bytes: total_ws,
         total_private_working_set_bytes: total_private_ws,
+        total_io_bytes_per_sec: total_io_bps,
+        logical_cpus: scratch.logical_cpus,
         pdh: pdh_sample,
         top_processes,
     })
@@ -717,6 +891,14 @@ pub fn percentile(sorted: &[f64], p: f64) -> f64 {
     sorted[idx]
 }
 
+pub fn is_ifeo_bare_taskmgr(raw_args: &[String]) -> bool {
+    if raw_args.len() == 2 {
+        let lower = raw_args[1].to_ascii_lowercase();
+        return lower.ends_with("taskmgr.exe") || lower.ends_with("taskmgr");
+    }
+    false
+}
+
 pub fn sanitize_ifeo_args(raw_args: Vec<String>) -> Vec<String> {
     if raw_args.len() >= 2 {
         let lower = raw_args[1].to_ascii_lowercase();
@@ -738,6 +920,37 @@ pub fn sanitize_ifeo_args(raw_args: Vec<String>) -> Vec<String> {
 mod tests {
     use super::*;
 
+    fn sample_entry(
+        pid: u32,
+        create_time_100ns: i64,
+        user_100ns: u64,
+        kernel_100ns: u64,
+        read_bytes: u64,
+        write_bytes: u64,
+    ) -> ProcessEntry {
+        ProcessEntry {
+            pid,
+            parent_pid: 4,
+            name: format!("proc-{pid}.exe"),
+            threads: 2,
+            handles: 50,
+            session_id: 1,
+            working_set_bytes: 4096,
+            private_working_set_bytes: 2048,
+            private_commit_bytes: 2048,
+            user_time_100ns: user_100ns,
+            kernel_time_100ns: kernel_100ns,
+            read_bytes,
+            write_bytes,
+            cycle_time: 1000,
+            create_time_100ns,
+            cpu_pct: 0.0,
+            read_bytes_per_sec: 0.0,
+            write_bytes_per_sec: 0.0,
+            io_bytes_per_sec: 0.0,
+        }
+    }
+
     #[test]
     fn nt_query_system_information_returns_non_empty_and_resizes_on_mismatch() {
         let (procs, retries) = query_system_processes_with_initial_capacity(64)
@@ -753,6 +966,64 @@ mod tests {
             procs.iter().any(|p| p.pid == my_pid),
             "current process PID {my_pid} must appear in SystemProcessInformation"
         );
+    }
+
+    #[test]
+    fn computes_cpu_and_io_deltas_and_guards_pid_reuse() {
+        let prev = vec![
+            sample_entry(100, 5000, 10_000_000, 10_000_000, 1000, 2000),
+            sample_entry(200, 6000, 50_000_000, 0, 5000, 5000),
+        ];
+        // Over 1.0s with 4 logical CPUs (= 40_000_000 100ns units capacity):
+        // PID 100 adds 10_000_000 100ns CPU -> 25.0%, +4096 read + 2048 write -> 6144.0 B/s.
+        // PID 200 has different create_time_100ns (PID reused) -> deltas must reset to 0.0.
+        let mut curr = vec![
+            sample_entry(100, 5000, 15_000_000, 15_000_000, 5096, 4048),
+            sample_entry(200, 9999, 60_000_000, 0, 9000, 9000),
+            sample_entry(300, 7000, 1_000_000, 0, 100, 100),
+        ];
+
+        compute_process_deltas(&prev, &mut curr, Duration::from_secs(1), 4);
+
+        assert!((curr[0].cpu_pct - 25.0).abs() < 1e-6);
+        assert!((curr[0].read_bytes_per_sec - 4096.0).abs() < 1e-6);
+        assert!((curr[0].write_bytes_per_sec - 2048.0).abs() < 1e-6);
+        assert!((curr[0].io_bytes_per_sec - 6144.0).abs() < 1e-6);
+
+        // PID reuse resets to zero
+        assert_eq!(curr[1].cpu_pct, 0.0);
+        assert_eq!(curr[1].io_bytes_per_sec, 0.0);
+
+        // Brand-new PID resets to zero
+        assert_eq!(curr[2].cpu_pct, 0.0);
+        assert_eq!(curr[2].io_bytes_per_sec, 0.0);
+    }
+
+    #[test]
+    fn scratch_populates_cpu_and_io_deltas_across_two_samples() {
+        let mut scratch = ProcessQueryScratch::default();
+        let (first, _) = query_system_processes_with_scratch(&mut scratch).expect("first sample");
+        assert!(first.iter().all(|p| p.cpu_pct == 0.0 && p.io_bytes_per_sec == 0.0));
+
+        // Spin briefly on CPU to accumulate measurable user/cycle time on self.
+        let spin_until = Instant::now() + Duration::from_millis(40);
+        let mut acc = 0u64;
+        while Instant::now() < spin_until {
+            acc = acc.wrapping_add(1);
+        }
+        std::hint::black_box(acc);
+
+        let my_pid = std::process::id();
+        let (second, _) =
+            query_system_processes_with_scratch(&mut scratch).expect("second sample");
+        let self_entry = second
+            .iter()
+            .find(|p| p.pid == my_pid)
+            .expect("self process must exist");
+        assert!(self_entry.handles > 0);
+        assert!(self_entry.private_working_set_bytes > 0);
+        assert!(self_entry.cycle_time > 0);
+        assert!(self_entry.cpu_pct >= 0.0 && self_entry.cpu_pct <= 100.0);
     }
 
     #[test]
@@ -789,7 +1060,31 @@ mod tests {
             r"C:\win-turbo\win-telemetry.exe".to_string(),
             r"C:\Windows\System32\taskmgr.exe".to_string(),
         ];
+        assert!(is_ifeo_bare_taskmgr(&args));
         let cleaned = sanitize_ifeo_args(args);
         assert_eq!(cleaned, vec![r"C:\win-turbo\win-telemetry.exe", "watch"]);
+
+        let args_with_subcmd = vec![
+            r"C:\win-turbo\win-telemetry.exe".to_string(),
+            r"C:\Windows\System32\taskmgr.exe".to_string(),
+            "snapshot".to_string(),
+            "--json".to_string(),
+        ];
+        assert!(!is_ifeo_bare_taskmgr(&args_with_subcmd));
+        assert_eq!(
+            sanitize_ifeo_args(args_with_subcmd),
+            vec![
+                r"C:\win-turbo\win-telemetry.exe",
+                "snapshot",
+                "--json"
+            ]
+        );
+
+        let normal = vec![
+            r"C:\win-turbo\win-telemetry.exe".to_string(),
+            "bench".to_string(),
+            "--json".to_string(),
+        ];
+        assert_eq!(sanitize_ifeo_args(normal.clone()), normal);
     }
 }

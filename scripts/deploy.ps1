@@ -214,7 +214,19 @@ if (-not [string]::IsNullOrWhiteSpace($SourceBinDir)) {
         if (-not (Test-Path -LiteralPath $resolvedBinDir)) {
             New-Item -ItemType Directory -Path $resolvedBinDir -Force | Out-Null
         }
-        foreach ($binName in @("ntfs-index.exe", "fast-copy.exe", "fast-parse.exe", "win-telemetry.exe", "win-ui-daemon.exe")) {
+        foreach ($binName in @(
+            "ntfs-index.exe",
+            "fast-copy.exe",
+            "fast-parse.exe",
+            "win-telemetry.exe",
+            "win-ui-daemon.exe",
+            "win-scheduler.exe",
+            "win-mem.exe",
+            "win-cleaner.exe",
+            "win-compress.exe",
+            "win-shell-audit.exe",
+            "win-dns.exe"
+        )) {
             $srcFile = Join-Path $resolvedSource $binName
             if (Test-Path -LiteralPath $srcFile) {
                 Copy-Item -LiteralPath $srcFile -Destination (Join-Path $resolvedBinDir $binName) -Force

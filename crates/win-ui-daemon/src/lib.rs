@@ -1,7 +1,16 @@
 #![cfg(windows)]
 
-use std::collections::VecDeque;
+pub mod actions;
+pub mod clipboard;
+pub mod math;
+pub mod query;
+pub mod renderer;
+
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::mem::size_of;
+use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -9,30 +18,12 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use win_safe::{collect_self_metrics, to_wide_null, OwnedHandle, ProcessSelfMetrics, WinError};
-use windows::core::{Interface, PCWSTR};
+use windows::core::PCWSTR;
 use windows::Win32::Foundation::{
-    BOOL, ERROR_BROKEN_PIPE, ERROR_NO_DATA, GENERIC_READ, GENERIC_WRITE, HANDLE, HGLOBAL,
-    HINSTANCE, HMODULE, HWND, LPARAM, LRESULT, RECT, WIN32_ERROR, WPARAM,
+    BOOL, ERROR_BROKEN_PIPE, ERROR_NO_DATA, GENERIC_READ, GENERIC_WRITE, HANDLE, HINSTANCE,
+    HMODULE, HWND, LPARAM, LRESULT, WIN32_ERROR, WPARAM,
 };
-use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_ALPHA_MODE_IGNORE, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_RECT_F, D2D_SIZE_U,
-};
-use windows::Win32::Graphics::Direct2D::{
-    D2D1CreateFactory, ID2D1Brush, ID2D1Factory, ID2D1RenderTarget, ID2D1SolidColorBrush,
-    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_FACTORY_TYPE_SINGLE_THREADED,
-    D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_PRESENT_OPTIONS_IMMEDIATELY,
-    D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_SOFTWARE,
-};
-use windows::Win32::Graphics::DirectWrite::{
-    DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
-    DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_NORMAL,
-    DWRITE_MEASURING_MODE_NATURAL,
-};
-use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
-use windows::Win32::Graphics::Gdi::{
-    CreateBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, SelectObject, ValidateRect, HBITMAP,
-    HDC, HGDIOBJ,
-};
+use windows::Win32::Graphics::Gdi::ValidateRect;
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, ReadFile, WriteFile, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_READ,
     FILE_SHARE_WRITE, OPEN_EXISTING,
@@ -40,30 +31,40 @@ use windows::Win32::Storage::FileSystem::{
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::Console::SetConsoleCtrlHandler;
 use windows::Win32::System::DataExchange::{
-    AddClipboardFormatListener, CloseClipboard, GetClipboardData, OpenClipboard,
-    RemoveClipboardFormatListener,
+    AddClipboardFormatListener, RemoveClipboardFormatListener,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
-use windows::Win32::System::Ole::CF_UNICODETEXT;
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_NOREPEAT, VK_SPACE,
+    RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, VK_DOWN,
+    VK_ESCAPE, VK_RETURN, VK_SPACE, VK_TAB, VK_UP, VK_V,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, GetWindowTextW,
-    GetWindowThreadProcessId, PeekMessageW, PostQuitMessage, RegisterClassExW, ShowWindow,
-    TranslateMessage, UnregisterClassW, CS_HREDRAW, CS_VREDRAW, EVENT_SYSTEM_FOREGROUND, HMENU,
-    MSG, PM_REMOVE, SW_HIDE, SW_SHOWNOACTIVATE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
-    WM_CLIPBOARDUPDATE, WM_DESTROY, WM_HOTKEY, WM_PAINT, WNDCLASSEXW, WS_EX_TOOLWINDOW,
+    GetWindowThreadProcessId, PeekMessageW, PostQuitMessage, RegisterClassExW,
+    SetForegroundWindow, ShowWindow, TranslateMessage, UnregisterClassW, CS_HREDRAW, CS_VREDRAW,
+    EVENT_SYSTEM_FOREGROUND, HMENU, MSG, PM_REMOVE, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE,
+    WA_INACTIVE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_ACTIVATE, WM_CHAR,
+    WM_CLIPBOARDUPDATE, WM_DESTROY, WM_HOTKEY, WM_KEYDOWN, WM_PAINT, WNDCLASSEXW, WS_EX_TOOLWINDOW,
     WS_EX_TOPMOST, WS_POPUP,
 };
 
+use actions::{center_window_on_active_monitor, launch_shell_target, lock_workstation};
+use clipboard::read_clipboard_unicode;
+pub use clipboard::{
+    default_clipboard_path, write_clipboard_unicode, ClipboardRing, MAX_CLIPBOARD_ENTRY_BYTES,
+};
+pub use math::{eval_expression, evaluate_math_query, MathError, MathEval};
+use query::{default_recent_path, AsyncPipeQueryWorker, WM_APP_QUERY_RESULTS};
+pub use query::{
+    rank_index_hits, resolve_instant_items, LauncherItem, RecentLaunchTracker, ResultKind,
+    MAX_VISIBLE_RESULTS,
+};
+pub use renderer::{D2dRenderer, LauncherViewState, LAUNCHER_HEIGHT, LAUNCHER_WIDTH};
+
 pub const DEFAULT_INDEX_PIPE: &str = r"\\.\pipe\win-turbo-index";
 const LAUNCHER_HOTKEY_ID: i32 = 0x5754;
-const LAUNCHER_WIDTH: u32 = 680;
-const LAUNCHER_HEIGHT: u32 = 340;
-const MAX_CLIPBOARD_CHARS: usize = 4096;
+const CLIPBOARD_HOTKEY_ID: i32 = 0x5755;
 
 static DAEMON_STOP: AtomicBool = AtomicBool::new(false);
 static CLASS_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -71,6 +72,10 @@ static WINDOW_VISIBLE: AtomicBool = AtomicBool::new(false);
 static FOCUS_CHANGE_COUNT: AtomicU64 = AtomicU64::new(0);
 static LAST_FOCUSED_TITLE: Mutex<String> = Mutex::new(String::new());
 static SHARED_CLIPBOARD: Mutex<Option<ClipboardRing>> = Mutex::new(None);
+
+thread_local! {
+    static INTERACTIVE_HOSTS: RefCell<HashMap<isize, InteractiveSession>> = RefCell::new(HashMap::new());
+}
 
 #[derive(Debug, Error)]
 pub enum UiError {
@@ -80,75 +85,14 @@ pub enum UiError {
     #[error("JSON error: {0}")]
     Json(#[from] serde_json::Error),
 
+    #[error("I/O error: {0}")]
+    Io(String),
+
     #[error("Index pipe protocol error: {0}")]
     Pipe(String),
 }
 
 pub type UiResult<T> = Result<T, UiError>;
-
-#[derive(Debug, Clone)]
-pub struct ClipboardRing {
-    capacity: usize,
-    entries: VecDeque<String>,
-}
-
-impl ClipboardRing {
-    pub fn new(capacity: usize) -> Self {
-        let cap = capacity.max(1);
-        Self {
-            capacity: cap,
-            entries: VecDeque::with_capacity(cap),
-        }
-    }
-
-    pub fn push(&mut self, text: impl Into<String>) -> bool {
-        let raw = text.into();
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            return false;
-        }
-        let normalized: String = trimmed.chars().take(MAX_CLIPBOARD_CHARS).collect();
-        if let Some(pos) = self.entries.iter().position(|e| e == &normalized) {
-            self.entries.remove(pos);
-        }
-        if self.entries.len() == self.capacity {
-            self.entries.pop_back();
-        }
-        self.entries.push_front(normalized);
-        true
-    }
-
-    pub fn filter(&self, query: &str, limit: usize) -> Vec<String> {
-        if limit == 0 {
-            return Vec::new();
-        }
-        if query.is_empty() {
-            return self.entries.iter().take(limit).cloned().collect();
-        }
-        let needle = query.to_lowercase();
-        self.entries
-            .iter()
-            .filter(|item| item.to_lowercase().contains(&needle))
-            .take(limit)
-            .cloned()
-            .collect()
-    }
-
-    #[inline]
-    pub fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-
-    #[inline]
-    pub fn capacity(&self) -> usize {
-        self.capacity
-    }
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IndexHit {
@@ -173,7 +117,7 @@ pub fn query_ntfs_index_pipe(
     limit: usize,
 ) -> UiResult<(Vec<IndexHit>, u64)> {
     let wide = to_wide_null(pipe_name);
-    // SAFETY: `wide` est une chaîne UTF-16 NUL-terminée valide; ouverture du Named Pipe local.
+    // SAFETY: `wide` is a valid NUL-terminated UTF-16 local Named Pipe path.
     let raw = unsafe {
         CreateFileW(
             PCWSTR(wide.as_ptr()),
@@ -187,7 +131,7 @@ pub fn query_ntfs_index_pipe(
     }
     .map_err(|e| WinError::from_windows("CreateFileW(index_pipe)", e))?;
 
-    // SAFETY: `raw` vient d'être retourné par `CreateFileW`.
+    // SAFETY: `raw` was just returned by `CreateFileW`.
     let pipe = unsafe { OwnedHandle::from_raw(raw, "CreateFileW(index_pipe)")? };
 
     let req = serde_json::json!({
@@ -201,7 +145,7 @@ pub fn query_ntfs_index_pipe(
     let mut remaining: &[u8] = &payload;
     while !remaining.is_empty() {
         let mut written = 0u32;
-        // SAFETY: `pipe.raw()` et `remaining` sont valides pendant `WriteFile`.
+        // SAFETY: `pipe.raw()` and `remaining` are valid for the duration of `WriteFile`.
         unsafe { WriteFile(pipe.raw(), Some(remaining), Some(&mut written), None) }
             .map_err(|e| WinError::from_windows("WriteFile(index_pipe)", e))?;
         if written == 0 {
@@ -214,7 +158,7 @@ pub fn query_ntfs_index_pipe(
     let mut chunk = [0u8; 4096];
     loop {
         let mut read_n = 0u32;
-        // SAFETY: `pipe.raw()` et `chunk` sont valides.
+        // SAFETY: `pipe.raw()` and `chunk` are valid.
         let res = unsafe { ReadFile(pipe.raw(), Some(&mut chunk), Some(&mut read_n), None) };
         if let Err(err) = res {
             let code = WIN32_ERROR::from_error(&err);
@@ -248,7 +192,7 @@ pub struct ComGuard {
 
 impl ComGuard {
     pub fn init_sta() -> UiResult<Self> {
-        // SAFETY: Initialisation COM STA sur le thread UI courant.
+        // SAFETY: Initializes COM STA on the current UI thread.
         let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
         let should_uninit = hr.is_ok();
         Ok(Self { should_uninit })
@@ -258,7 +202,7 @@ impl ComGuard {
 impl Drop for ComGuard {
     fn drop(&mut self) {
         if self.should_uninit {
-            // SAFETY: Apparié 1:1 avec `CoInitializeEx` réussi sur le même thread.
+            // SAFETY: Paired 1:1 with successful `CoInitializeEx` on the same thread.
             unsafe { CoUninitialize() };
         }
     }
@@ -268,7 +212,7 @@ pub struct OwnedWinEventHook(HWINEVENTHOOK);
 
 impl OwnedWinEventHook {
     pub fn register_foreground() -> UiResult<Self> {
-        // SAFETY: `WINEVENT_OUTOFCONTEXT` exécute le callback dans notre propre boucle de messages sans injection DLL.
+        // SAFETY: `WINEVENT_OUTOFCONTEXT` delivers events on our message loop without DLL injection.
         let hook = unsafe {
             SetWinEventHook(
                 EVENT_SYSTEM_FOREGROUND,
@@ -290,7 +234,7 @@ impl OwnedWinEventHook {
 impl Drop for OwnedWinEventHook {
     fn drop(&mut self) {
         if !self.0.is_invalid() {
-            // SAFETY: `self.0` provient de `SetWinEventHook` et est désenregistré une seule fois.
+            // SAFETY: `self.0` was created by `SetWinEventHook` and is unhooked once.
             let _ = unsafe { UnhookWinEvent(self.0) };
         }
     }
@@ -309,10 +253,10 @@ unsafe extern "system" fn win_event_proc(
         return;
     }
     let mut buf = [0u16; 256];
-    // SAFETY: `buf` est un tampon UTF-16 valide de 256 éléments.
+    // SAFETY: `buf` is a valid 256-element UTF-16 buffer.
     let len = unsafe { GetWindowTextW(hwnd, &mut buf) };
     let mut pid = 0u32;
-    // SAFETY: `hwnd` est valide et `&mut pid` est un pointeur valide.
+    // SAFETY: `hwnd` is valid and `&mut pid` is a valid out-pointer.
     let _ = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
 
     let title = if len > 0 {
@@ -326,279 +270,106 @@ unsafe extern "system" fn win_event_proc(
     }
 }
 
-struct OffscreenDcTarget {
-    hdc: HDC,
-    bitmap: HBITMAP,
-    prev_obj: HGDIOBJ,
+struct InteractiveSession {
+    renderer: Rc<D2dRenderer>,
+    worker: AsyncPipeQueryWorker,
+    query: String,
+    selected: usize,
+    cached_hits: Vec<IndexHit>,
+    items: Vec<LauncherItem>,
+    recent: RecentLaunchTracker,
+    clipboard_path: PathBuf,
+    recent_path: PathBuf,
+    last_pipe_us: Option<u64>,
+    pipe_online: bool,
+    last_gen: u64,
+    suppress_deactivate: bool,
 }
 
-impl OffscreenDcTarget {
-    fn create(width: u32, height: u32) -> UiResult<Self> {
-        // SAFETY: `CreateCompatibleDC(HDC::default())` alloue un DC mémoire indépendant.
-        let hdc = unsafe { CreateCompatibleDC(HDC::default()) };
-        if hdc.is_invalid() {
-            return Err(WinError::last_os("CreateCompatibleDC").into());
-        }
-        // SAFETY: `CreateBitmap` 32bpp crée un bitmap BGRA compatible `CreateDCRenderTarget` même en Session 0.
-        let bitmap = unsafe { CreateBitmap(width as i32, height as i32, 1, 32, None) };
-        if bitmap.is_invalid() {
-            let err = WinError::last_os("CreateBitmap");
-            // SAFETY: Libère `hdc` en cas d'échec de création bitmap.
-            unsafe {
-                let _ = DeleteDC(hdc);
-            }
-            return Err(err.into());
-        }
-        // SAFETY: `hdc` et `bitmap` sont valides; `prev_obj` est restauré dans `Drop`.
-        let prev_obj = unsafe { SelectObject(hdc, HGDIOBJ(bitmap.0)) };
-        Ok(Self {
-            hdc,
-            bitmap,
-            prev_obj,
-        })
-    }
-}
-
-impl Drop for OffscreenDcTarget {
-    fn drop(&mut self) {
-        // SAFETY: Restaure l'objet GDI précédent et libère le bitmap et le DC dans l'ordre inverse.
-        unsafe {
-            if !self.prev_obj.is_invalid() {
-                let _ = SelectObject(self.hdc, self.prev_obj);
-            }
-            if !self.bitmap.is_invalid() {
-                let _ = DeleteObject(HGDIOBJ(self.bitmap.0));
-            }
-            if !self.hdc.is_invalid() {
-                let _ = DeleteDC(self.hdc);
-            }
-        }
-    }
-}
-
-pub struct D2dRenderer {
-    _d2d_factory: ID2D1Factory,
-    _dwrite_factory: IDWriteFactory,
-    render_target: ID2D1RenderTarget,
-    _offscreen_dc: Option<OffscreenDcTarget>,
-    text_format: IDWriteTextFormat,
-    panel_brush: ID2D1SolidColorBrush,
-    accent_brush: ID2D1SolidColorBrush,
-    text_brush: ID2D1Brush,
-    width: f32,
-    height: f32,
-}
-
-impl D2dRenderer {
-    pub fn create_factories() -> UiResult<(ID2D1Factory, IDWriteFactory)> {
-        // SAFETY: Création d'une factory Direct2D mono-thread sur le thread UI.
-        let d2d: ID2D1Factory =
-            unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None) }
-                .map_err(|e| WinError::from_windows("D2D1CreateFactory", e))?;
-
-        // SAFETY: Création d'une factory DirectWrite partagée.
-        let dwrite: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED) }
-            .map_err(|e| WinError::from_windows("DWriteCreateFactory", e))?;
-
-        Ok((d2d, dwrite))
-    }
-
-    pub fn new(hwnd: HWND, width: u32, height: u32) -> UiResult<Self> {
-        let (d2d_factory, dwrite_factory) = Self::create_factories()?;
-
-        let rt_props = D2D1_RENDER_TARGET_PROPERTIES::default();
-        let hwnd_props = D2D1_HWND_RENDER_TARGET_PROPERTIES {
-            hwnd,
-            pixelSize: D2D_SIZE_U { width, height },
-            presentOptions: D2D1_PRESENT_OPTIONS_IMMEDIATELY,
+impl InteractiveSession {
+    fn refresh_instant_and_render(&mut self) {
+        let items = if let Ok(guard) = SHARED_CLIPBOARD.lock() {
+            let empty_ring = ClipboardRing::new(1);
+            let ring = guard.as_ref().unwrap_or(&empty_ring);
+            resolve_instant_items(
+                &self.query,
+                ring,
+                &self.cached_hits,
+                &self.recent,
+                MAX_VISIBLE_RESULTS,
+            )
+        } else {
+            Vec::new()
         };
+        if self.selected >= items.len() {
+            self.selected = items.len().saturating_sub(1);
+        }
+        self.items = items;
 
-        let mut offscreen_dc = None;
-        // SAFETY: `hwnd` est valide; fallback vers logiciel puis DCRenderTarget en Session 0 / sans swapchain DXGI.
-        let render_target: ID2D1RenderTarget = match unsafe {
-            d2d_factory.CreateHwndRenderTarget(&rt_props, &hwnd_props)
-        } {
-            Ok(hwnd_rt) => hwnd_rt
-                .cast()
-                .map_err(|e| WinError::from_windows("ID2D1HwndRenderTarget::cast", e))?,
-            Err(_) => {
-                let sw_props = D2D1_RENDER_TARGET_PROPERTIES {
-                    r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
-                    ..Default::default()
-                };
-                // SAFETY: Fallback Direct2D logiciel sur `hwnd` valide.
-                match unsafe { d2d_factory.CreateHwndRenderTarget(&sw_props, &hwnd_props) } {
-                    Ok(hwnd_rt) => hwnd_rt
-                        .cast()
-                        .map_err(|e| WinError::from_windows("ID2D1HwndRenderTarget::cast", e))?,
-                    Err(_) => {
-                        let dc_props = D2D1_RENDER_TARGET_PROPERTIES {
-                            r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
-                            pixelFormat: D2D1_PIXEL_FORMAT {
-                                format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                                alphaMode: D2D1_ALPHA_MODE_IGNORE,
-                            },
-                            ..Default::default()
-                        };
-                        let dc_target = OffscreenDcTarget::create(width, height)?;
-                        // SAFETY: `dc_props` spécifie `DXGI_FORMAT_B8G8R8A8_UNORM` compatible avec le bitmap 32bpp.
-                        let dc_rt = unsafe { d2d_factory.CreateDCRenderTarget(&dc_props) }
-                            .map_err(|e| WinError::from_windows("CreateDCRenderTarget", e))?;
-                        let bind_rect = RECT {
-                            left: 0,
-                            top: 0,
-                            right: width as i32,
-                            bottom: height as i32,
-                        };
-                        // SAFETY: `dc_target.hdc` et `bind_rect` sont valides et restent vivants tant que `dc_rt` vit.
-                        unsafe { dc_rt.BindDC(dc_target.hdc, &bind_rect) }
-                            .map_err(|e| WinError::from_windows("ID2D1DCRenderTarget::BindDC", e))?;
-                        offscreen_dc = Some(dc_target);
-                        dc_rt
-                            .cast()
-                            .map_err(|e| WinError::from_windows("ID2D1DCRenderTarget::cast", e))?
+        let status = self.build_status_text();
+        let view = LauncherViewState {
+            query: &self.query,
+            items: &self.items,
+            selected: self.selected,
+            status_right: &status,
+            placeholder: "Search files, =math, >clip, >lock...",
+        };
+        let _ = self.renderer.render_state(&view);
+    }
+
+    fn build_status_text(&self) -> String {
+        let trimmed = self.query.trim_start();
+        if trimmed.starts_with('=') {
+            "MATH".to_string()
+        } else if trimmed.starts_with(">clip") {
+            let count = SHARED_CLIPBOARD
+                .lock()
+                .ok()
+                .and_then(|g| g.as_ref().map(ClipboardRing::len))
+                .unwrap_or(0);
+            format!("CLIP • {count}")
+        } else if trimmed.starts_with('>') {
+            "COMMAND".to_string()
+        } else if self.pipe_online {
+            if let Some(us) = self.last_pipe_us {
+                format!("{} hits • {us} µs", self.items.len())
+            } else {
+                format!("{} hits", self.items.len())
+            }
+        } else {
+            "LOCAL".to_string()
+        }
+    }
+
+    fn submit_query(&mut self) {
+        self.selected = 0;
+        self.refresh_instant_and_render();
+        let trimmed = self.query.trim_start();
+        if !trimmed.starts_with('=') && !trimmed.starts_with('>') {
+            self.last_gen = self.worker.submit(self.query.clone(), MAX_VISIBLE_RESULTS);
+        } else if let Some(arg) = trimmed.strip_prefix(">copy-path").map(str::trim) {
+            if !arg.is_empty() {
+                self.last_gen = self.worker.submit(arg.to_string(), MAX_VISIBLE_RESULTS);
+            }
+        }
+    }
+}
+
+struct InteractiveHostGuard(isize);
+
+impl Drop for InteractiveHostGuard {
+    fn drop(&mut self) {
+        let session = INTERACTIVE_HOSTS.with(|hosts| hosts.borrow_mut().remove(&self.0));
+        if let Some(s) = session {
+            let _ = s.recent.save_to_path(&s.recent_path);
+            if let Ok(mut guard) = SHARED_CLIPBOARD.lock() {
+                if let Some(ring) = guard.as_mut() {
+                    if ring.is_dirty() {
+                        let _ = ring.save_to_path(&s.clipboard_path);
                     }
                 }
             }
-        };
-
-        let font_wide = to_wide_null("Segoe UI");
-        let locale_wide = to_wide_null("en-US");
-        // SAFETY: Les chaînes UTF-16 sont NUL-terminées et les constantes DirectWrite sont valides.
-        let text_format = unsafe {
-            dwrite_factory.CreateTextFormat(
-                PCWSTR(font_wide.as_ptr()),
-                None,
-                DWRITE_FONT_WEIGHT_NORMAL,
-                DWRITE_FONT_STYLE_NORMAL,
-                DWRITE_FONT_STRETCH_NORMAL,
-                15.0,
-                PCWSTR(locale_wide.as_ptr()),
-            )
         }
-        .map_err(|e| WinError::from_windows("CreateTextFormat", e))?;
-
-        let panel_color = D2D1_COLOR_F {
-            r: 0.13,
-            g: 0.15,
-            b: 0.19,
-            a: 1.0,
-        };
-        let accent_color = D2D1_COLOR_F {
-            r: 0.22,
-            g: 0.56,
-            b: 0.96,
-            a: 1.0,
-        };
-        let text_color = D2D1_COLOR_F {
-            r: 0.93,
-            g: 0.95,
-            b: 0.98,
-            a: 1.0,
-        };
-
-        // SAFETY: `render_target` est valide et les couleurs sont finies dans [0, 1].
-        let panel_brush = unsafe { render_target.CreateSolidColorBrush(&panel_color, None) }
-            .map_err(|e| WinError::from_windows("CreateSolidColorBrush(panel)", e))?;
-        // SAFETY: Idem.
-        let accent_brush = unsafe { render_target.CreateSolidColorBrush(&accent_color, None) }
-            .map_err(|e| WinError::from_windows("CreateSolidColorBrush(accent)", e))?;
-        // SAFETY: Idem.
-        let text_solid = unsafe { render_target.CreateSolidColorBrush(&text_color, None) }
-            .map_err(|e| WinError::from_windows("CreateSolidColorBrush(text)", e))?;
-        let text_brush: ID2D1Brush = text_solid
-            .cast()
-            .map_err(|e| WinError::from_windows("ID2D1SolidColorBrush::cast(ID2D1Brush)", e))?;
-
-        Ok(Self {
-            _d2d_factory: d2d_factory,
-            _dwrite_factory: dwrite_factory,
-            render_target,
-            _offscreen_dc: offscreen_dc,
-            text_format,
-            panel_brush,
-            accent_brush,
-            text_brush,
-            width: width as f32,
-            height: height as f32,
-        })
-    }
-
-    pub fn render_frame(&self, query: &str, items: &[String]) -> UiResult<()> {
-        let bg = D2D1_COLOR_F {
-            r: 0.08,
-            g: 0.09,
-            b: 0.12,
-            a: 1.0,
-        };
-        let header_rect = D2D_RECT_F {
-            left: 12.0,
-            top: 12.0,
-            right: self.width - 12.0,
-            bottom: 52.0,
-        };
-        let accent_bar = D2D_RECT_F {
-            left: 12.0,
-            top: 54.0,
-            right: self.width - 12.0,
-            bottom: 57.0,
-        };
-
-        let header_utf16: Vec<u16> = format!("> {query}").encode_utf16().collect();
-
-        // SAFETY: Toutes les ressources Direct2D appartiennent à `self.render_target`.
-        unsafe {
-            self.render_target.BeginDraw();
-            self.render_target.Clear(Some(&bg));
-            self.render_target
-                .FillRectangle(&header_rect, &self.panel_brush);
-            self.render_target
-                .FillRectangle(&accent_bar, &self.accent_brush);
-
-            let header_text_rect = D2D_RECT_F {
-                left: 22.0,
-                top: 20.0,
-                right: self.width - 22.0,
-                bottom: 48.0,
-            };
-            self.render_target.DrawText(
-                &header_utf16,
-                &self.text_format,
-                &header_text_rect,
-                &self.text_brush,
-                D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                DWRITE_MEASURING_MODE_NATURAL,
-            );
-
-            let mut y = 68.0f32;
-            for item in items.iter().take(8) {
-                if y + 28.0 > self.height - 10.0 {
-                    break;
-                }
-                let row_rect = D2D_RECT_F {
-                    left: 16.0,
-                    top: y,
-                    right: self.width - 16.0,
-                    bottom: y + 26.0,
-                };
-                let utf16: Vec<u16> = item.encode_utf16().collect();
-                self.render_target.DrawText(
-                    &utf16,
-                    &self.text_format,
-                    &row_rect,
-                    &self.text_brush,
-                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                    DWRITE_MEASURING_MODE_NATURAL,
-                );
-                y += 30.0;
-            }
-
-            self.render_target
-                .EndDraw(None, None)
-                .map_err(|e| WinError::from_windows("ID2D1RenderTarget::EndDraw", e))?;
-        }
-
-        Ok(())
     }
 }
 
@@ -607,13 +378,14 @@ pub struct LauncherWindow {
     hinstance: HINSTANCE,
     class_name_wide: Vec<u16>,
     hotkey_registered: bool,
+    clip_hotkey_registered: bool,
     clipboard_listening: bool,
-    renderer: D2dRenderer,
+    renderer: Rc<D2dRenderer>,
 }
 
 impl LauncherWindow {
     pub fn create(register_hotkey: bool, listen_clipboard: bool) -> UiResult<Self> {
-        // SAFETY: `GetModuleHandleW(None)` retourne le handle de l'exécutable courant.
+        // SAFETY: `GetModuleHandleW(None)` returns the current executable module handle.
         let module = unsafe { GetModuleHandleW(None) }
             .map_err(|e| WinError::from_windows("GetModuleHandleW(self)", e))?;
         let hinstance: HINSTANCE = module.into();
@@ -632,13 +404,13 @@ impl LauncherWindow {
             ..Default::default()
         };
 
-        // SAFETY: `wc` est initialisé correctement et `class_name_wide` reste vivant durant l'enregistrement.
+        // SAFETY: `wc` is properly sized and `class_name_wide` outlives registration.
         let atom = unsafe { RegisterClassExW(&wc) };
         if atom == 0 {
             return Err(WinError::last_os("RegisterClassExW").into());
         }
 
-        // SAFETY: Crée une fenêtre popup cachée (WS_POPUP sans WS_VISIBLE).
+        // SAFETY: Creates a hidden topmost tool window (`WS_POPUP` without `WS_VISIBLE`).
         let hwnd_res = unsafe {
             CreateWindowExW(
                 WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
@@ -659,25 +431,25 @@ impl LauncherWindow {
         let hwnd = match hwnd_res {
             Ok(h) => h,
             Err(err) => {
-                // SAFETY: Désenregistre la classe si la création de la fenêtre a échoué.
+                // SAFETY: Unregisters window class on window creation failure.
                 let _ = unsafe { UnregisterClassW(PCWSTR(class_name_wide.as_ptr()), hinstance) };
                 return Err(WinError::from_windows("CreateWindowExW", err).into());
             }
         };
 
         let renderer = match D2dRenderer::new(hwnd, LAUNCHER_WIDTH, LAUNCHER_HEIGHT) {
-            Ok(r) => r,
+            Ok(r) => Rc::new(r),
             Err(err) => {
-                // SAFETY: Détruit la fenêtre et la classe avant de retourner l'erreur.
+                // SAFETY: Destroys window and class before returning error.
                 let _ = unsafe { DestroyWindow(hwnd) };
-                // SAFETY: La fenêtre associée a été détruite.
+                // SAFETY: Window associated with class has been destroyed.
                 let _ = unsafe { UnregisterClassW(PCWSTR(class_name_wide.as_ptr()), hinstance) };
                 return Err(err);
             }
         };
 
         let hotkey_registered = if register_hotkey {
-            // SAFETY: Enregistre `Alt+Space` associé à `hwnd`.
+            // SAFETY: Registers global `Alt+Space` hotkey bound to `hwnd`.
             unsafe {
                 RegisterHotKey(
                     hwnd,
@@ -691,8 +463,23 @@ impl LauncherWindow {
             false
         };
 
+        let clip_hotkey_registered = if register_hotkey {
+            // SAFETY: Registers global `Ctrl+Shift+V` hotkey bound to `hwnd`.
+            unsafe {
+                RegisterHotKey(
+                    hwnd,
+                    CLIPBOARD_HOTKEY_ID,
+                    MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT,
+                    u32::from(VK_V.0),
+                )
+            }
+            .is_ok()
+        } else {
+            false
+        };
+
         let clipboard_listening = if listen_clipboard {
-            // SAFETY: Abonne `hwnd` aux notifications `WM_CLIPBOARDUPDATE`.
+            // SAFETY: Subscribes `hwnd` to `WM_CLIPBOARDUPDATE` notifications.
             unsafe { AddClipboardFormatListener(hwnd) }.is_ok()
         } else {
             false
@@ -703,6 +490,7 @@ impl LauncherWindow {
             hinstance,
             class_name_wide,
             hotkey_registered,
+            clip_hotkey_registered,
             clipboard_listening,
             renderer,
         })
@@ -717,18 +505,22 @@ impl LauncherWindow {
         self.renderer.render_frame(query, items)
     }
 
+    pub fn render_state(&self, state: &LauncherViewState<'_>) -> UiResult<()> {
+        self.renderer.render_state(state)
+    }
+
     pub fn set_visible(&self, visible: bool) {
         let cmd = if visible { SW_SHOWNOACTIVATE } else { SW_HIDE };
         WINDOW_VISIBLE.store(visible, Ordering::Release);
-        // SAFETY: `self.hwnd` est un handle de fenêtre valide.
+        // SAFETY: `self.hwnd` is a valid launcher window handle.
         let _ = unsafe { ShowWindow(self.hwnd, cmd) };
     }
 
     pub fn drain_messages(&self) {
         let mut msg = MSG::default();
-        // SAFETY: Vide la file de messages du thread courant sans bloquer.
+        // SAFETY: Non-blocking message pump drain on current UI thread.
         while unsafe { PeekMessageW(&mut msg, HWND::default(), 0, 0, PM_REMOVE) }.as_bool() {
-            // SAFETY: `msg` vient d'être extrait par `PeekMessageW`.
+            // SAFETY: `msg` was retrieved by `PeekMessageW`.
             unsafe {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
@@ -740,20 +532,239 @@ impl LauncherWindow {
 impl Drop for LauncherWindow {
     fn drop(&mut self) {
         if self.clipboard_listening {
-            // SAFETY: `self.hwnd` est encore valide; retire le listener avant destruction.
+            // SAFETY: `self.hwnd` is still valid; removes clipboard listener before destroy.
             let _ = unsafe { RemoveClipboardFormatListener(self.hwnd) };
         }
         if self.hotkey_registered {
-            // SAFETY: Désenregistre le raccourci `LAUNCHER_HOTKEY_ID`.
+            // SAFETY: Unregisters `Alt+Space` hotkey.
             let _ = unsafe { UnregisterHotKey(self.hwnd, LAUNCHER_HOTKEY_ID) };
         }
-        // SAFETY: `self.hwnd` appartient exclusivement à `LauncherWindow`.
+        if self.clip_hotkey_registered {
+            // SAFETY: Unregisters `Ctrl+Shift+V` hotkey.
+            let _ = unsafe { UnregisterHotKey(self.hwnd, CLIPBOARD_HOTKEY_ID) };
+        }
+        // SAFETY: `self.hwnd` is exclusively owned by `LauncherWindow`.
         let _ = unsafe { DestroyWindow(self.hwnd) };
-        // SAFETY: Aucune fenêtre de cette classe ne subsiste.
+        // SAFETY: No windows of this unique class remain.
         let _ = unsafe {
             UnregisterClassW(PCWSTR(self.class_name_wide.as_ptr()), self.hinstance)
         };
     }
+}
+
+fn show_and_focus_launcher(hwnd: HWND, preset_query: Option<&str>) {
+    center_window_on_active_monitor(hwnd, LAUNCHER_WIDTH as i32, LAUNCHER_HEIGHT as i32);
+    INTERACTIVE_HOSTS.with(|hosts| {
+        if let Some(session) = hosts.borrow_mut().get_mut(&(hwnd.0 as isize)) {
+            session.suppress_deactivate = true;
+            if let Some(q) = preset_query {
+                session.query = q.to_string();
+            } else {
+                session.query.clear();
+            }
+            session.submit_query();
+        }
+    });
+    WINDOW_VISIBLE.store(true, Ordering::Release);
+    // SAFETY: `hwnd` is a valid window owned by this thread.
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = SetForegroundWindow(hwnd);
+    }
+    INTERACTIVE_HOSTS.with(|hosts| {
+        if let Some(session) = hosts.borrow_mut().get_mut(&(hwnd.0 as isize)) {
+            session.suppress_deactivate = false;
+        }
+    });
+}
+
+fn hide_launcher(hwnd: HWND) {
+    WINDOW_VISIBLE.store(false, Ordering::Release);
+    // SAFETY: `hwnd` is a valid window owned by this thread.
+    let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
+}
+
+fn handle_keydown(hwnd: HWND, vk: u16) -> bool {
+    let mut handled = false;
+    let mut action_to_run: Option<LauncherItem> = None;
+
+    INTERACTIVE_HOSTS.with(|hosts| {
+        let mut map = hosts.borrow_mut();
+        let Some(session) = map.get_mut(&(hwnd.0 as isize)) else {
+            return;
+        };
+
+        if vk == VK_ESCAPE.0 {
+            handled = true;
+            hide_launcher(hwnd);
+            return;
+        }
+        if vk == VK_UP.0 {
+            handled = true;
+            session.selected = session.selected.saturating_sub(1);
+            session.refresh_instant_and_render();
+            return;
+        }
+        if vk == VK_DOWN.0 {
+            handled = true;
+            if !session.items.is_empty() {
+                let max_idx = session.items.len().min(MAX_VISIBLE_RESULTS) - 1;
+                session.selected = (session.selected + 1).min(max_idx);
+                session.refresh_instant_and_render();
+            }
+            return;
+        }
+        if vk == VK_TAB.0 {
+            handled = true;
+            if let Some(item) = session.items.get(session.selected).cloned() {
+                match item.kind {
+                    ResultKind::Cmd if item.payload == "cmd:open-clip" => {
+                        session.query = ">clip ".to_string();
+                        session.submit_query();
+                    }
+                    ResultKind::Cmd if item.payload == "cmd:open-copy-path" => {
+                        session.query = ">copy-path ".to_string();
+                        session.submit_query();
+                    }
+                    ResultKind::Dir => {
+                        session.query = format!("{}\\", item.payload.trim_end_matches('\\'));
+                        session.submit_query();
+                    }
+                    _ => {}
+                }
+            }
+            return;
+        }
+        if vk == VK_RETURN.0 {
+            handled = true;
+            action_to_run = session.items.get(session.selected).cloned();
+        }
+    });
+
+    if let Some(item) = action_to_run {
+        execute_launcher_item(hwnd, &item);
+    }
+    handled
+}
+
+fn execute_launcher_item(hwnd: HWND, item: &LauncherItem) {
+    match item.kind {
+        ResultKind::Math => {
+            if !item.payload.is_empty() {
+                let _ = write_clipboard_unicode(hwnd, &item.payload);
+                if let Ok(mut guard) = SHARED_CLIPBOARD.lock() {
+                    if let Some(ring) = guard.as_mut() {
+                        ring.push(item.payload.clone());
+                    }
+                }
+                hide_launcher(hwnd);
+            }
+        }
+        ResultKind::Clip => {
+            if !item.payload.is_empty() {
+                let _ = write_clipboard_unicode(hwnd, &item.payload);
+                hide_launcher(hwnd);
+            }
+        }
+        ResultKind::Dir | ResultKind::File | ResultKind::App => {
+            if !item.payload.is_empty() {
+                INTERACTIVE_HOSTS.with(|hosts| {
+                    if let Some(session) = hosts.borrow_mut().get_mut(&(hwnd.0 as isize)) {
+                        session.recent.record(&item.payload);
+                        let _ = session.recent.save_to_path(&session.recent_path);
+                    }
+                });
+                hide_launcher(hwnd);
+                let _ = launch_shell_target(hwnd, &item.payload);
+            }
+        }
+        ResultKind::Cmd => match item.payload.as_str() {
+            "cmd:lock" => {
+                hide_launcher(hwnd);
+                let _ = lock_workstation();
+            }
+            "cmd:quit" => {
+                DAEMON_STOP.store(true, Ordering::Release);
+                // SAFETY: Signals message loop exit on clean quit command.
+                unsafe { PostQuitMessage(0) };
+            }
+            "cmd:clear-clip" => {
+                let clip_path = INTERACTIVE_HOSTS.with(|hosts| {
+                    hosts
+                        .borrow()
+                        .get(&(hwnd.0 as isize))
+                        .map(|s| s.clipboard_path.clone())
+                });
+                if let Ok(mut guard) = SHARED_CLIPBOARD.lock() {
+                    if let Some(ring) = guard.as_mut() {
+                        ring.clear();
+                        if let Some(p) = clip_path {
+                            let _ = ring.save_to_path(&p);
+                        }
+                    }
+                }
+                INTERACTIVE_HOSTS.with(|hosts| {
+                    if let Some(session) = hosts.borrow_mut().get_mut(&(hwnd.0 as isize)) {
+                        session.refresh_instant_and_render();
+                    }
+                });
+            }
+            "cmd:open-clip" => {
+                INTERACTIVE_HOSTS.with(|hosts| {
+                    if let Some(session) = hosts.borrow_mut().get_mut(&(hwnd.0 as isize)) {
+                        session.query = ">clip ".to_string();
+                        session.submit_query();
+                    }
+                });
+            }
+            "cmd:open-copy-path" => {
+                INTERACTIVE_HOSTS.with(|hosts| {
+                    if let Some(session) = hosts.borrow_mut().get_mut(&(hwnd.0 as isize)) {
+                        session.query = ">copy-path ".to_string();
+                        session.submit_query();
+                    }
+                });
+            }
+            other => {
+                if let Some(path) = other.strip_prefix("cmd:copy-path:") {
+                    if !path.is_empty() {
+                        let _ = write_clipboard_unicode(hwnd, path);
+                        hide_launcher(hwnd);
+                    }
+                }
+            }
+        },
+        ResultKind::Info => {}
+    }
+}
+
+fn handle_char_input(hwnd: HWND, wparam: WPARAM) {
+    let Some(ch) = u32::try_from(wparam.0).ok().and_then(char::from_u32) else {
+        return;
+    };
+
+    INTERACTIVE_HOSTS.with(|hosts| {
+        let mut map = hosts.borrow_mut();
+        let Some(session) = map.get_mut(&(hwnd.0 as isize)) else {
+            return;
+        };
+
+        if ch == '\x08' {
+            session.query.pop();
+            session.submit_query();
+        } else if ch == '\x7f' {
+            let trimmed = session.query.trim_end();
+            let cut = trimmed
+                .rfind(|c: char| c.is_whitespace() || c == '\\' || c == '/')
+                .map(|i| i + 1)
+                .unwrap_or(0);
+            session.query.truncate(cut);
+            session.submit_query();
+        } else if !ch.is_control() {
+            session.query.push(ch);
+            session.submit_query();
+        }
+    });
 }
 
 unsafe extern "system" fn launcher_wnd_proc(
@@ -764,76 +775,117 @@ unsafe extern "system" fn launcher_wnd_proc(
 ) -> LRESULT {
     match msg {
         WM_HOTKEY if wparam.0 as i32 == LAUNCHER_HOTKEY_ID => {
-            let next = !WINDOW_VISIBLE.load(Ordering::Acquire);
-            WINDOW_VISIBLE.store(next, Ordering::Release);
-            let cmd = if next { SW_SHOWNOACTIVATE } else { SW_HIDE };
-            // SAFETY: `hwnd` est la fenêtre courante du callback.
-            let _ = unsafe { ShowWindow(hwnd, cmd) };
+            if WINDOW_VISIBLE.load(Ordering::Acquire) {
+                hide_launcher(hwnd);
+            } else {
+                show_and_focus_launcher(hwnd, None);
+            }
             LRESULT(0)
         }
-        WM_CLIPBOARDUPDATE => {
-            if let Some(text) = read_clipboard_unicode(hwnd) {
-                if let Ok(mut guard) = SHARED_CLIPBOARD.lock() {
-                    if let Some(ring) = guard.as_mut() {
-                        ring.push(text);
+        WM_HOTKEY if wparam.0 as i32 == CLIPBOARD_HOTKEY_ID => {
+            show_and_focus_launcher(hwnd, Some(">clip "));
+            LRESULT(0)
+        }
+        WM_KEYDOWN => {
+            if handle_keydown(hwnd, (wparam.0 & 0xFFFF) as u16) {
+                LRESULT(0)
+            } else {
+                // SAFETY: Delegates unhandled keys to default window proc.
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
+        }
+        WM_CHAR => {
+            handle_char_input(hwnd, wparam);
+            LRESULT(0)
+        }
+        WM_APP_QUERY_RESULTS => {
+            INTERACTIVE_HOSTS.with(|hosts| {
+                let mut map = hosts.borrow_mut();
+                if let Some(session) = map.get_mut(&(hwnd.0 as isize)) {
+                    if let Some(res) = session.worker.take_latest() {
+                        session.pipe_online = res.pipe_ok;
+                        session.last_pipe_us = res.pipe_ok.then_some(res.elapsed_us);
+                        if res.pipe_ok {
+                            session.cached_hits = res.hits;
+                        }
+                        if res.generation >= session.last_gen || !session.cached_hits.is_empty() {
+                            session.refresh_instant_and_render();
+                        }
                     }
+                }
+            });
+            LRESULT(0)
+        }
+        WM_ACTIVATE => {
+            let state = (wparam.0 & 0xFFFF) as u32;
+            if state == WA_INACTIVE && WINDOW_VISIBLE.load(Ordering::Acquire) {
+                let should_hide = INTERACTIVE_HOSTS.with(|hosts| {
+                    hosts
+                        .borrow()
+                        .get(&(hwnd.0 as isize))
+                        .is_some_and(|s| !s.suppress_deactivate)
+                });
+                if should_hide {
+                    hide_launcher(hwnd);
                 }
             }
             LRESULT(0)
         }
+        WM_CLIPBOARDUPDATE => {
+            if let Some(text) = read_clipboard_unicode(hwnd) {
+                let clip_path = INTERACTIVE_HOSTS.with(|hosts| {
+                    hosts
+                        .borrow()
+                        .get(&(hwnd.0 as isize))
+                        .map(|s| s.clipboard_path.clone())
+                });
+                if let Ok(mut guard) = SHARED_CLIPBOARD.lock() {
+                    if let Some(ring) = guard.as_mut() {
+                        if ring.push(text) {
+                            if let Some(path) = clip_path {
+                                let _ = ring.save_debounced(&path, Duration::from_secs(1));
+                            }
+                        }
+                    }
+                }
+                INTERACTIVE_HOSTS.with(|hosts| {
+                    if let Some(session) = hosts.borrow_mut().get_mut(&(hwnd.0 as isize)) {
+                        if session.query.trim_start().starts_with(">clip") {
+                            session.refresh_instant_and_render();
+                        }
+                    }
+                });
+            }
+            LRESULT(0)
+        }
         WM_PAINT => {
-            // SAFETY: Valide la zone client pour éviter une boucle WM_PAINT infinie.
+            // SAFETY: Validates client rect first to prevent WM_PAINT spin.
             let _ = unsafe { ValidateRect(hwnd, None) };
+            INTERACTIVE_HOSTS.with(|hosts| {
+                if let Some(session) = hosts.borrow_mut().get_mut(&(hwnd.0 as isize)) {
+                    let status = session.build_status_text();
+                    let view = LauncherViewState {
+                        query: &session.query,
+                        items: &session.items,
+                        selected: session.selected,
+                        status_right: &status,
+                        placeholder: "Search files, =math, >clip, >lock...",
+                    };
+                    let _ = session.renderer.render_state(&view);
+                }
+            });
             LRESULT(0)
         }
         WM_DESTROY => {
-            // SAFETY: Signale la fin si une boucle `GetMessageW` est active.
+            // SAFETY: Terminates `GetMessageW` loop cleanly when window is destroyed.
             unsafe { PostQuitMessage(0) };
             LRESULT(0)
         }
         _ => {
-            // SAFETY: Délègue les autres messages à la procédure Win32 par défaut.
+            // SAFETY: Delegates unhandled messages to default Win32 procedure.
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
     }
-}
-
-fn read_clipboard_unicode(owner: HWND) -> Option<String> {
-    // SAFETY: Ouvre temporairement le presse-papiers et garantit `CloseClipboard` avant de retourner.
-    if unsafe { OpenClipboard(owner) }.is_err() {
-        return None;
-    }
-
-    let result = (|| -> Option<String> {
-        // SAFETY: `CF_UNICODETEXT` est un format presse-papiers standard.
-        let handle = unsafe { GetClipboardData(u32::from(CF_UNICODETEXT.0)) }.ok()?;
-        let hglobal = HGLOBAL(handle.0);
-        // SAFETY: Verrouille le bloc mémoire global UTF-16 NUL-terminé.
-        let ptr = unsafe { GlobalLock(hglobal) }.cast::<u16>();
-        if ptr.is_null() {
-            return None;
-        }
-
-        let mut len = 0usize;
-        while len < MAX_CLIPBOARD_CHARS {
-            // SAFETY: Le presse-papiers `CF_UNICODETEXT` est NUL-terminé; borne stricte.
-            let ch = unsafe { *ptr.add(len) };
-            if ch == 0 {
-                break;
-            }
-            len += 1;
-        }
-        // SAFETY: `ptr` pointe sur au moins `len` unités `u16` valides tant que le verrou `GlobalLock` est tenu.
-        let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
-        let text = String::from_utf16_lossy(slice);
-        // SAFETY: Déverrouille `hglobal` avant de fermer le presse-papiers.
-        let _ = unsafe { GlobalUnlock(hglobal) };
-        Some(text)
-    })();
-
-    // SAFETY: Toujours apparié avec `OpenClipboard` réussi.
-    let _ = unsafe { CloseClipboard() };
-    result
 }
 
 unsafe extern "system" fn daemon_ctrl_handler(_ctrl_type: u32) -> BOOL {
@@ -843,7 +895,7 @@ unsafe extern "system" fn daemon_ctrl_handler(_ctrl_type: u32) -> BOOL {
 
 pub fn install_daemon_ctrl_handler() -> UiResult<()> {
     DAEMON_STOP.store(false, Ordering::Release);
-    // SAFETY: `daemon_ctrl_handler` respecte l'ABI `PHANDLER_ROUTINE`.
+    // SAFETY: `daemon_ctrl_handler` matches `PHANDLER_ROUTINE` ABI.
     unsafe { SetConsoleCtrlHandler(Some(daemon_ctrl_handler), true) }
         .map_err(|e| WinError::from_windows("SetConsoleCtrlHandler", e))?;
     Ok(())
@@ -884,32 +936,68 @@ pub fn run_ui_bench_cycles(
         ));
     }
 
+    let mut recent = RecentLaunchTracker::default();
+    recent.record(r"C:\Windows\System32\notepad.exe");
+    let cached_hits: Vec<IndexHit> = (0..32)
+        .map(|i| IndexHit {
+            frn: i as u64 + 1,
+            path: format!(r"C:\workspace\crates\module_{i:02}.rs"),
+            is_dir: i % 5 == 0,
+            attributes: 0,
+        })
+        .collect();
+
     for _ in 0..3 {
-        let filtered = ring.filter("module", 8);
-        window.render("module", &filtered)?;
+        let items = resolve_instant_items("module", &ring, &cached_hits, &recent, MAX_VISIBLE_RESULTS);
+        let view = LauncherViewState {
+            query: "module",
+            items: &items,
+            selected: 0,
+            status_right: "BENCH",
+            placeholder: "Search files, =math, >clip, >lock...",
+        };
+        window.render_state(&view)?;
         window.drain_messages();
     }
 
     let metrics_before = collect_self_metrics()?;
     let pipe_available = pipe_name.is_some_and(|p| query_ntfs_index_pipe(p, "a", 1).is_ok());
-    let queries = ["module", "crates", "02", "win-turbo", "item", "04"];
+    let queries = [
+        "module",
+        "= 128 * 1024 + 512",
+        ">clip item",
+        "notepad",
+        ">lock",
+        "crates",
+    ];
     let mut latencies_ms = Vec::with_capacity(cycles);
 
     for i in 0..cycles {
         let q = queries[i % queries.len()];
         let t0 = Instant::now();
 
-        let mut rows = ring.filter(q, 8);
-        if pipe_available {
+        let items = if pipe_available && !q.starts_with('=') && !q.starts_with('>') {
             if let Some(pipe) = pipe_name {
-                if let Ok((hits, _)) = query_ntfs_index_pipe(pipe, q, 4) {
-                    for h in hits {
-                        rows.push(h.path);
-                    }
+                if let Ok((hits, _)) = query_ntfs_index_pipe(pipe, q, 16) {
+                    resolve_instant_items(q, &ring, &hits, &recent, MAX_VISIBLE_RESULTS)
+                } else {
+                    resolve_instant_items(q, &ring, &cached_hits, &recent, MAX_VISIBLE_RESULTS)
                 }
+            } else {
+                resolve_instant_items(q, &ring, &cached_hits, &recent, MAX_VISIBLE_RESULTS)
             }
-        }
-        window.render(q, &rows)?;
+        } else {
+            resolve_instant_items(q, &ring, &cached_hits, &recent, MAX_VISIBLE_RESULTS)
+        };
+
+        let view = LauncherViewState {
+            query: q,
+            items: &items,
+            selected: i % items.len().max(1),
+            status_right: "10 hits",
+            placeholder: "Search files, =math, >clip, >lock...",
+        };
+        window.render_state(&view)?;
         window.drain_messages();
 
         latencies_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
@@ -986,23 +1074,49 @@ pub fn run_interactive_daemon(pipe_name: &str) -> UiResult<()> {
     let window = LauncherWindow::create(true, true)?;
     let _hook = OwnedWinEventHook::register_foreground().ok();
 
+    let clipboard_path = default_clipboard_path();
+    let recent_path = default_recent_path();
+
+    let ring = ClipboardRing::load_from_path(&clipboard_path, 128)
+        .unwrap_or_else(|_| ClipboardRing::new(128));
     if let Ok(mut guard) = SHARED_CLIPBOARD.lock() {
-        *guard = Some(ClipboardRing::new(128));
+        *guard = Some(ring);
     }
 
-    let initial_rows = query_ntfs_index_pipe(pipe_name, "", 8)
-        .map(|(hits, _)| hits.into_iter().map(|h| h.path).collect::<Vec<_>>())
-        .unwrap_or_else(|_| vec!["win-turbo ready (Alt+Space to toggle)".to_string()]);
-    window.render("", &initial_rows)?;
+    let recent = RecentLaunchTracker::load_from_path(&recent_path).unwrap_or_default();
+    let worker = AsyncPipeQueryWorker::spawn(pipe_name.to_string(), window.hwnd());
+    let hwnd_key = window.hwnd().0 as isize;
+
+    let mut session = InteractiveSession {
+        renderer: Rc::clone(&window.renderer),
+        worker,
+        query: String::new(),
+        selected: 0,
+        cached_hits: Vec::new(),
+        items: Vec::new(),
+        recent,
+        clipboard_path,
+        recent_path,
+        last_pipe_us: None,
+        pipe_online: false,
+        last_gen: 0,
+        suppress_deactivate: false,
+    };
+    session.submit_query();
+
+    INTERACTIVE_HOSTS.with(|hosts| {
+        hosts.borrow_mut().insert(hwnd_key, session);
+    });
+    let _host_guard = InteractiveHostGuard(hwnd_key);
 
     let mut msg = MSG::default();
     while !DAEMON_STOP.load(Ordering::Acquire) {
-        // SAFETY: Boucle de messages Win32 standard du thread UI.
+        // SAFETY: Standard Win32 message loop for the launcher UI thread.
         let ret = unsafe { GetMessageW(&mut msg, HWND::default(), 0, 0) };
         if ret.0 <= 0 {
             break;
         }
-        // SAFETY: `msg` provient de `GetMessageW`.
+        // SAFETY: `msg` came from `GetMessageW`.
         unsafe {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
