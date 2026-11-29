@@ -11,3 +11,5 @@
 *.evtx.tmp
 benchmarks/results/*.tmp
 .swarm/
+__pycache__/
+*.pyc
