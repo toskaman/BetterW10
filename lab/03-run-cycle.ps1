@@ -90,17 +90,17 @@ try {
         New-Item -ItemType Directory -Path "C:\win-turbo\bin", "C:\win-turbo\scripts", "C:\win-turbo\lab" -Force | Out-Null
     }
 
-    Write-Host "[COPY] Staging Rust release binaries & scripts into VM..." -ForegroundColor Cyan
+    Write-Host "[COPY] Staging Rust release binaries & scripts into VM via Copy-VMFile..." -ForegroundColor Cyan
     foreach ($b in ($requiredBins + @("tests-e2e.exe"))) {
         $src = Join-Path $TargetBinDir $b
         if (Test-Path -LiteralPath $src) {
-            Copy-Item -Path $src -Destination "C:\win-turbo\bin\$b" -ToSession $session -Force
+            Copy-VMFile -Name $VMName -SourcePath $src -DestinationPath "C:\win-turbo\bin\$b" -CreateFullPath -FileSource Host -Force
         }
     }
-    Copy-Item -Path (Join-Path $RepoRoot "scripts\deploy.ps1") -Destination "C:\win-turbo\scripts\deploy.ps1" -ToSession $session -Force
-    Copy-Item -Path (Join-Path $RepoRoot "scripts\rollback.ps1") -Destination "C:\win-turbo\scripts\rollback.ps1" -ToSession $session -Force
-    Copy-Item -Path (Join-Path $RepoRoot "lab\02-build-corpus.ps1") -Destination "C:\win-turbo\lab\02-build-corpus.ps1" -ToSession $session -Force
-    Copy-Item -Path (Join-Path $RepoRoot "lab\04-soak-and-gates.ps1") -Destination "C:\win-turbo\lab\04-soak-and-gates.ps1" -ToSession $session -Force
+    Copy-VMFile -Name $VMName -SourcePath (Join-Path $RepoRoot "scripts\deploy.ps1") -DestinationPath "C:\win-turbo\scripts\deploy.ps1" -CreateFullPath -FileSource Host -Force
+    Copy-VMFile -Name $VMName -SourcePath (Join-Path $RepoRoot "scripts\rollback.ps1") -DestinationPath "C:\win-turbo\scripts\rollback.ps1" -CreateFullPath -FileSource Host -Force
+    Copy-VMFile -Name $VMName -SourcePath (Join-Path $RepoRoot "lab\02-build-corpus.ps1") -DestinationPath "C:\win-turbo\lab\02-build-corpus.ps1" -CreateFullPath -FileSource Host -Force
+    Copy-VMFile -Name $VMName -SourcePath (Join-Path $RepoRoot "lab\04-soak-and-gates.ps1") -DestinationPath "C:\win-turbo\lab\04-soak-and-gates.ps1" -CreateFullPath -FileSource Host -Force
 
     # Ensure deterministic corpus exists on D:\corpus
     $hasCorpus = Invoke-Command -Session $session -ScriptBlock {

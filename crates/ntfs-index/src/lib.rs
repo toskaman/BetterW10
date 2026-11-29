@@ -13,8 +13,8 @@ use thiserror::Error;
 use win_safe::{to_wide_null, OwnedHandle, WinError};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{
-    ERROR_BROKEN_PIPE, ERROR_HANDLE_EOF, ERROR_NO_DATA, ERROR_PIPE_CONNECTED, GENERIC_READ,
-    GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, WIN32_ERROR,
+    ERROR_BROKEN_PIPE, ERROR_HANDLE_EOF, ERROR_JOURNAL_NOT_ACTIVE, ERROR_NO_DATA,
+    ERROR_PIPE_CONNECTED, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, WIN32_ERROR,
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FlushFileBuffers, GetFileInformationByHandle, ReadFile, WriteFile,
@@ -23,10 +23,10 @@ use windows::Win32::Storage::FileSystem::{
     OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
 };
 use windows::Win32::System::Ioctl::{
-    FSCTL_ENUM_USN_DATA, FSCTL_QUERY_USN_JOURNAL, FSCTL_READ_USN_JOURNAL, MFT_ENUM_DATA_V0,
-    READ_USN_JOURNAL_DATA_V0, USN_JOURNAL_DATA_V0, USN_REASON_BASIC_INFO_CHANGE,
-    USN_REASON_FILE_CREATE, USN_REASON_FILE_DELETE, USN_REASON_RENAME_NEW_NAME,
-    USN_REASON_RENAME_OLD_NAME,
+    CREATE_USN_JOURNAL_DATA, FSCTL_CREATE_USN_JOURNAL, FSCTL_ENUM_USN_DATA,
+    FSCTL_QUERY_USN_JOURNAL, FSCTL_READ_USN_JOURNAL, MFT_ENUM_DATA_V0, READ_USN_JOURNAL_DATA_V0,
+    USN_JOURNAL_DATA_V0, USN_REASON_BASIC_INFO_CHANGE, USN_REASON_FILE_CREATE,
+    USN_REASON_FILE_DELETE, USN_REASON_RENAME_NEW_NAME, USN_REASON_RENAME_OLD_NAME,
 };
 use windows::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE,
@@ -570,16 +570,17 @@ pub fn parse_volume_letter(input: &str) -> IndexResult<char> {
     Ok(first.to_ascii_uppercase())
 }
 
-/// Ouvre le volume brut `\\.\X:` en lecture seule (`GENERIC_READ`, nécessite élévation admin).
+/// Ouvre le volume brut `\\.\X:` en lecture/écriture (nécessite élévation admin, fallback lecture seule).
 pub fn open_volume_handle(volume_letter: char) -> IndexResult<OwnedHandle> {
     let path = format!(r"\\.\{}:", volume_letter.to_ascii_uppercase());
     let wide = to_wide_null(&path);
 
-    // SAFETY: `wide` est NUL-terminé; l'ouverture est strictement en lecture seule avec partage complet.
+    // SAFETY: `wide` est NUL-terminé; l'ouverture avec partage complet ne modifie pas les données fichiers
+    // et permet `FSCTL_CREATE_USN_JOURNAL` si le journal n'est pas encore initialisé.
     let raw = unsafe {
         CreateFileW(
             PCWSTR(wide.as_ptr()),
-            GENERIC_READ.0,
+            (GENERIC_READ | GENERIC_WRITE).0,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             None,
             OPEN_EXISTING,
@@ -587,6 +588,20 @@ pub fn open_volume_handle(volume_letter: char) -> IndexResult<OwnedHandle> {
             HANDLE::default(),
         )
     }
+    .or_else(|_| {
+        // SAFETY: Fallback en lecture seule si le volume est protégé en écriture.
+        unsafe {
+            CreateFileW(
+                PCWSTR(wide.as_ptr()),
+                GENERIC_READ.0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                None,
+                OPEN_EXISTING,
+                FILE_FLAGS_AND_ATTRIBUTES(0),
+                HANDLE::default(),
+            )
+        }
+    })
     .map_err(|e| WinError::from_windows("CreateFileW(volume)", e))?;
 
     // SAFETY: `raw` vient d'être retourné par `CreateFileW` avec succès.
@@ -625,28 +640,63 @@ pub fn query_root_frn(volume_letter: char) -> IndexResult<u64> {
     Ok(frn)
 }
 
-/// Interroge les métadonnées du journal USN via `FSCTL_QUERY_USN_JOURNAL`.
-pub fn query_usn_journal(volume: &OwnedHandle) -> IndexResult<USN_JOURNAL_DATA_V0> {
-    // SAFETY: `USN_JOURNAL_DATA_V0` est un POD C zéro-initialisable.
-    let mut data: USN_JOURNAL_DATA_V0 = unsafe { zeroed() };
+/// Crée le journal USN sur un volume NTFS fraîchement formaté s'il est inactif.
+pub fn create_usn_journal(volume: &OwnedHandle) -> IndexResult<()> {
+    let create_data = CREATE_USN_JOURNAL_DATA {
+        MaximumSize: 32 * 1024 * 1024,
+        AllocationDelta: 4 * 1024 * 1024,
+    };
     let mut bytes_returned: u32 = 0;
 
-    // SAFETY: Le tampon de sortie correspond exactement à `USN_JOURNAL_DATA_V0`.
+    // SAFETY: `create_data` est un POD C valide passé à `FSCTL_CREATE_USN_JOURNAL`.
     unsafe {
         DeviceIoControl(
             volume.raw(),
-            FSCTL_QUERY_USN_JOURNAL,
+            FSCTL_CREATE_USN_JOURNAL,
+            Some((&create_data as *const CREATE_USN_JOURNAL_DATA).cast::<c_void>()),
+            size_of::<CREATE_USN_JOURNAL_DATA>() as u32,
             None,
             0,
-            Some((&mut data as *mut USN_JOURNAL_DATA_V0).cast::<c_void>()),
-            size_of::<USN_JOURNAL_DATA_V0>() as u32,
             Some(&mut bytes_returned),
             None,
         )
     }
-    .map_err(|e| WinError::from_windows("FSCTL_QUERY_USN_JOURNAL", e))?;
+    .map_err(|e| WinError::from_windows("FSCTL_CREATE_USN_JOURNAL", e))?;
+    Ok(())
+}
 
-    Ok(data)
+/// Interroge les métadonnées du journal USN via `FSCTL_QUERY_USN_JOURNAL`,
+/// en créant le journal automatiquement s'il n'est pas encore actif (`ERROR_JOURNAL_NOT_ACTIVE`).
+pub fn query_usn_journal(volume: &OwnedHandle) -> IndexResult<USN_JOURNAL_DATA_V0> {
+    let query_once = || -> Result<USN_JOURNAL_DATA_V0, windows::core::Error> {
+        // SAFETY: `USN_JOURNAL_DATA_V0` est un POD C zéro-initialisable.
+        let mut data: USN_JOURNAL_DATA_V0 = unsafe { zeroed() };
+        let mut bytes_returned: u32 = 0;
+
+        // SAFETY: Le tampon de sortie correspond exactement à `USN_JOURNAL_DATA_V0`.
+        unsafe {
+            DeviceIoControl(
+                volume.raw(),
+                FSCTL_QUERY_USN_JOURNAL,
+                None,
+                0,
+                Some((&mut data as *mut USN_JOURNAL_DATA_V0).cast::<c_void>()),
+                size_of::<USN_JOURNAL_DATA_V0>() as u32,
+                Some(&mut bytes_returned),
+                None,
+            )?;
+        }
+        Ok(data)
+    };
+
+    match query_once() {
+        Ok(data) => Ok(data),
+        Err(err) if WIN32_ERROR::from_error(&err) == Some(ERROR_JOURNAL_NOT_ACTIVE) => {
+            create_usn_journal(volume)?;
+            Ok(query_once().map_err(|e| WinError::from_windows("FSCTL_QUERY_USN_JOURNAL", e))?)
+        }
+        Err(err) => Err(WinError::from_windows("FSCTL_QUERY_USN_JOURNAL", err).into()),
+    }
 }
 
 /// Effectue un scan initial complet de la MFT via `FSCTL_ENUM_USN_DATA`.
