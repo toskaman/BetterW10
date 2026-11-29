@@ -169,7 +169,8 @@ fn cmd_watch(
                 break;
             }
         }
-        let snap = capture_snapshot_with_scratch(pdh.as_mut(), 10, &mut scratch)?;
+        let top_n = if quiet { 0 } else { 10 };
+        let snap = capture_snapshot_with_scratch(pdh.as_mut(), top_n, &mut scratch)?;
         let self_m = collect_self_metrics()?;
 
         if quiet {

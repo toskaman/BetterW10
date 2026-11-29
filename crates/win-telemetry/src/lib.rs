@@ -188,6 +188,13 @@ impl ProcessQueryScratch {
 pub fn query_system_processes_with_scratch(
     scratch: &mut ProcessQueryScratch,
 ) -> TelemetryResult<(&mut Vec<ProcessEntry>, u32)> {
+    query_system_processes_internal(scratch, true)
+}
+
+fn query_system_processes_internal(
+    scratch: &mut ProcessQueryScratch,
+    resolve_names: bool,
+) -> TelemetryResult<(&mut Vec<ProcessEntry>, u32)> {
     let nt_query = load_nt_query_system_information()?;
     let mut retries: u32 = 0;
     let mut return_len: u32 = 0;
@@ -241,7 +248,9 @@ pub fn query_system_processes_with_scratch(
         // SAFETY: `offset` est aligné (garanti par le noyau) et reste dans les bornes de `valid_bytes`.
         let info = unsafe { &*(base_ptr.add(offset).cast::<SystemProcessInformationAbi>()) };
 
-        let name = if info.image_name.length > 0 && !info.image_name.buffer.is_null() {
+        let name = if !resolve_names {
+            String::new()
+        } else if info.image_name.length > 0 && !info.image_name.buffer.is_null() {
             let char_len = usize::from(info.image_name.length / 2);
             // SAFETY: `image_name.buffer` pointe à l'intérieur de `scratch.buf` sur `char_len` unités UTF-16.
             let slice = unsafe { std::slice::from_raw_parts(info.image_name.buffer, char_len) };
@@ -563,7 +572,7 @@ pub fn capture_snapshot_with_scratch(
     scratch: &mut ProcessQueryScratch,
 ) -> TelemetryResult<SystemSnapshot> {
     let t0 = Instant::now();
-    let (procs, retries) = query_system_processes_with_scratch(scratch)?;
+    let (procs, retries) = query_system_processes_internal(scratch, top_n > 0)?;
     let pdh_sample = match pdh {
         Some(q) => q.sample().ok(),
         None => None,

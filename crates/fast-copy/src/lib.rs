@@ -21,8 +21,8 @@ use win_safe::{query_ioring_capabilities, to_wide_null, OwnedHandle, WinError};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{
     ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_HANDLE_EOF, ERROR_IO_PENDING,
-    ERROR_MORE_DATA, ERROR_NO_MORE_FILES, FILETIME, GENERIC_READ, GENERIC_WRITE, HANDLE,
-    INVALID_HANDLE_VALUE, WIN32_ERROR,
+    ERROR_NO_MORE_FILES, FILETIME, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
+    WIN32_ERROR,
 };
 use windows::Win32::Storage::FileSystem::{
     CreateDirectoryW, CreateFileW, FileAllocationInfo, FileBasicInfo, FileEndOfFileInfo,
@@ -30,16 +30,15 @@ use windows::Win32::Storage::FileSystem::{
     FindNextFileW, GetFileAttributesW, GetFileInformationByHandle, MoveFileExW, ReadFile,
     SetFileAttributesW, SetFileInformationByHandle, SetFileTime, WriteFile,
     BY_HANDLE_FILE_INFORMATION, CREATE_ALWAYS, FILE_ALLOCATION_INFO, FILE_ATTRIBUTE_ARCHIVE,
-    FILE_ATTRIBUTE_COMPRESSED, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_ENCRYPTED,
-    FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_NOT_CONTENT_INDEXED,
-    FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SPARSE_FILE,
+    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NORMAL,
+    FILE_ATTRIBUTE_NOT_CONTENT_INDEXED, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT,
     FILE_ATTRIBUTE_SYSTEM, FILE_ATTRIBUTE_TEMPORARY, FILE_BASIC_INFO, FILE_END_OF_FILE_INFO,
     FILE_FLAGS_AND_ATTRIBUTES, FILE_FLAG_NO_BUFFERING, FILE_FLAG_OVERLAPPED,
     FILE_FLAG_SEQUENTIAL_SCAN, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
     FIND_FIRST_EX_LARGE_FETCH, INVALID_FILE_ATTRIBUTES, MOVEFILE_REPLACE_EXISTING, OPEN_EXISTING,
     WIN32_FIND_DATAW,
 };
-use windows::Win32::System::Ioctl::{FSCTL_GET_RETRIEVAL_POINTERS, IOCTL_STORAGE_QUERY_PROPERTY};
+use windows::Win32::System::Ioctl::IOCTL_STORAGE_QUERY_PROPERTY;
 use windows::Win32::System::Memory::{
     VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE,
 };
@@ -61,12 +60,6 @@ const TL_MAX_BUF_BYTES: usize = 32 * 1024 * 1024;
 const RAM_STAGING_MIN_BYTES: usize = 256 * 1024 * 1024;
 const RAM_STAGING_MAX_BYTES: usize = 4 * 1024 * 1024 * 1024;
 const RAM_STAGING_DEFAULT_BYTES: usize = 1024 * 1024 * 1024;
-const STAGE_ASYNC_MIN_BYTES: usize = 64 * 1024;
-const STAGE_ASYNC_CHUNK_BYTES: usize = 8 * 1024 * 1024;
-const STAGE_READ_QD: usize = 4;
-const STAGE_LCN_BATCH_MAX: usize = 128;
-const STAGE_NON_DIRECT_ATTR_MASK: u32 =
-    FILE_ATTRIBUTE_COMPRESSED.0 | FILE_ATTRIBUTE_SPARSE_FILE.0 | FILE_ATTRIBUTE_ENCRYPTED.0;
 const ACCESS_DELETE: u32 = 0x0001_0000;
 const FILE_RENAME_INFO_HEADER_BYTES: usize = 20;
 
@@ -674,7 +667,7 @@ struct StagingSlab {
     len: usize,
 }
 
-// SAFETY: `StagingSlab` possède exclusivement son allocation VirtualAlloc et n'expose que `&[u8]` en parallèle.
+// SAFETY: `StagingSlab` possède exclusivement son allocation mémoire et n'expose que `&[u8]` en parallèle.
 unsafe impl Send for StagingSlab {}
 // SAFETY: L'accès concurrent depuis les workers Rayon se fait uniquement en lecture partagée (`&[u8]`).
 unsafe impl Sync for StagingSlab {}
@@ -687,37 +680,21 @@ impl StagingSlab {
                 len: 0,
             };
         }
-        let aligned_len = round_up_usize(len, SECTOR_ALIGNMENT);
-        // SAFETY: `VirtualAlloc(MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)` retourne une région alignée 64 KiB
-        // garantie initialisée à zéro à la demande (demand-zero) par le noyau Windows, sans `memset` préalable.
-        let raw = unsafe {
-            VirtualAlloc(
-                None,
-                aligned_len,
-                MEM_COMMIT | MEM_RESERVE,
-                PAGE_READWRITE,
-            )
-        };
+        // SAFETY: `VirtualAlloc(MEM_COMMIT | MEM_RESERVE)` alloue des pages alignées 64 KiB garanties zéro par l'OS sans memset préalable.
+        let raw = unsafe { VirtualAlloc(None, len, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) };
         let ptr = NonNull::new(raw.cast::<u8>()).expect("StagingSlab VirtualAlloc OOM");
-        Self {
-            ptr,
-            len: aligned_len,
-        }
+        Self { ptr, len }
     }
 
     fn len(&self) -> usize {
         self.len
     }
 
-    fn as_mut_ptr(&mut self) -> *mut u8 {
-        self.ptr.as_ptr()
-    }
-
     fn as_slice(&self) -> &[u8] {
         if self.len == 0 {
             return &[];
         }
-        // SAFETY: `self.ptr` pointe vers `self.len` octets demand-zero valides pour la durée de `&self`.
+        // SAFETY: `self.ptr` pointe vers `self.len` octets initialisés et valides pour la durée de `&self`.
         unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
     }
 
@@ -725,7 +702,7 @@ impl StagingSlab {
         if self.len == 0 {
             return &mut [];
         }
-        // SAFETY: `self.ptr` pointe vers `self.len` octets demand-zero exclusivement empruntés par `&mut self`.
+        // SAFETY: `self.ptr` pointe vers `self.len` octets initialisés et exclusivement empruntés par `&mut self`.
         unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len) }
     }
 }
@@ -733,8 +710,10 @@ impl StagingSlab {
 impl Drop for StagingSlab {
     fn drop(&mut self) {
         if self.len > 0 {
-            // SAFETY: `self.ptr` a été retourné par `VirtualAlloc` avec `MEM_RESERVE`; `dwSize = 0` avec `MEM_RELEASE` libère tout le bloc.
-            let _ = unsafe { VirtualFree(self.ptr.as_ptr().cast::<c_void>(), 0, MEM_RELEASE) };
+            // SAFETY: `self.ptr` a été alloué avec `VirtualAlloc(MEM_COMMIT | MEM_RESERVE)` et est libéré avec `dwSize = 0`.
+            unsafe {
+                let _ = VirtualFree(self.ptr.as_ptr().cast::<c_void>(), 0, MEM_RELEASE);
+            }
         }
     }
 }
@@ -1302,340 +1281,6 @@ fn copy_file_iocp_known_meta(
     Ok(file_size)
 }
 
-#[repr(C)]
-struct StartingVcnInputAbi {
-    starting_vcn: i64,
-}
-
-#[repr(C)]
-struct RetrievalPointersOneExtentAbi {
-    extent_count: u32,
-    _pad: u32,
-    starting_vcn: i64,
-    next_vcn: i64,
-    lcn: i64,
-}
-
-struct AsyncStageFile {
-    cursor_idx: usize,
-    slab_offset: usize,
-    file_len: usize,
-    first_lcn: i64,
-    handle: Option<OwnedHandle>,
-    remaining_tasks: usize,
-    bytes_read: usize,
-}
-
-struct StageReadTask {
-    batch_idx: usize,
-    slab_offset: usize,
-    file_offset: u64,
-    logical_len: usize,
-    req_len: usize,
-}
-
-#[repr(C)]
-struct StageSlot {
-    overlapped: OVERLAPPED,
-    slot_idx: usize,
-    task_idx: usize,
-}
-
-fn set_allocation_size(handle: &OwnedHandle, size: u64) {
-    if size < STAGE_ASYNC_MIN_BYTES as u64 {
-        return;
-    }
-    let info = FILE_ALLOCATION_INFO {
-        AllocationSize: i64::try_from(size).unwrap_or(i64::MAX),
-    };
-    // SAFETY: `info` a le layout exact `FILE_ALLOCATION_INFO` pour `FileAllocationInfo`.
-    let _ = unsafe {
-        SetFileInformationByHandle(
-            handle.raw(),
-            FileAllocationInfo,
-            (&info as *const FILE_ALLOCATION_INFO).cast::<c_void>(),
-            size_of::<FILE_ALLOCATION_INFO>() as u32,
-        )
-    };
-}
-
-fn query_first_lcn(handle: &OwnedHandle) -> i64 {
-    let input = StartingVcnInputAbi { starting_vcn: 0 };
-    let mut output = RetrievalPointersOneExtentAbi {
-        extent_count: 0,
-        _pad: 0,
-        starting_vcn: 0,
-        next_vcn: 0,
-        lcn: i64::MAX,
-    };
-    let mut returned: u32 = 0;
-    // SAFETY: `input` et `output` respectent exactement l'ABI x64 de `FSCTL_GET_RETRIEVAL_POINTERS`.
-    let res = unsafe {
-        DeviceIoControl(
-            handle.raw(),
-            FSCTL_GET_RETRIEVAL_POINTERS,
-            Some((&input as *const StartingVcnInputAbi).cast::<c_void>()),
-            size_of::<StartingVcnInputAbi>() as u32,
-            Some((&mut output as *mut RetrievalPointersOneExtentAbi).cast::<c_void>()),
-            size_of::<RetrievalPointersOneExtentAbi>() as u32,
-            Some(&mut returned),
-            None,
-        )
-    };
-    let ok = match res {
-        Ok(()) => true,
-        Err(err) => WIN32_ERROR::from_error(&err) == Some(ERROR_MORE_DATA),
-    };
-    if ok && output.extent_count > 0 && output.lcn >= 0 {
-        output.lcn
-    } else {
-        i64::MAX
-    }
-}
-
-/// # Safety
-/// `slot` doit pointer vers un `StageSlot` inactif à adresse fixe et `[slab_base + task.slab_offset .. + task.req_len)`
-/// doit être aligné sur 4096, dans les bornes du slab VirtualAlloc et disjoint de tout autre I/O en vol.
-unsafe fn submit_stage_read(
-    handle: &OwnedHandle,
-    slab_base: *mut u8,
-    slot: *mut StageSlot,
-    task_idx: usize,
-    task: &StageReadTask,
-) -> CopyResult<()> {
-    // SAFETY: `slot` est garanti inactif par le prérequis de la fonction.
-    let s = unsafe { &mut *slot };
-    s.task_idx = task_idx;
-    reset_overlapped(&mut s.overlapped, task.file_offset);
-
-    let ov_ptr: *mut OVERLAPPED = &mut s.overlapped;
-    // SAFETY: La tranche demandée est bornée dans le slab demand-zero et strictement disjointe des autres slots.
-    let slice = unsafe {
-        std::slice::from_raw_parts_mut(slab_base.add(task.slab_offset), task.req_len)
-    };
-
-    // SAFETY: `slice` et `ov_ptr` restent valides à adresse stable jusqu'au paquet de complétion IOCP.
-    let res = unsafe { ReadFile(handle.raw(), Some(slice), None, Some(ov_ptr)) };
-    match res {
-        Ok(()) => Ok(()),
-        Err(err) if WIN32_ERROR::from_error(&err) == Some(ERROR_IO_PENDING) => Ok(()),
-        Err(err) => Err(WinError::from_windows("ReadFile(stage async)", err).into()),
-    }
-}
-
-fn cancel_and_drain_stage(batch: &[AsyncStageFile], iocp: &OwnedHandle, mut in_flight: usize) {
-    if in_flight == 0 {
-        return;
-    }
-    for file in batch {
-        if let Some(ref handle) = file.handle {
-            // SAFETY: Annule les I/O asynchrones en attente avant libération des slots et du slab.
-            let _ = unsafe { CancelIoEx(handle.raw(), None) };
-        }
-    }
-    while in_flight > 0 {
-        let mut transferred: u32 = 0;
-        let mut key: usize = 0;
-        let mut ov_ptr: *mut OVERLAPPED = ptr::null_mut();
-        // SAFETY: `iocp` est un port de complétion valide.
-        let _ = unsafe {
-            GetQueuedCompletionStatus(
-                iocp.raw(),
-                &mut transferred,
-                &mut key,
-                &mut ov_ptr,
-                5_000,
-            )
-        };
-        if ov_ptr.is_null() {
-            break;
-        }
-        in_flight -= 1;
-    }
-}
-
-fn execute_stage_async_batch(
-    slab: &mut StagingSlab,
-    batch: &mut Vec<AsyncStageFile>,
-    wave: &mut Vec<(usize, usize, usize)>,
-) -> CopyResult<()> {
-    if batch.is_empty() {
-        return Ok(());
-    }
-
-    // Tri ascenseur par LCN physique pour minimiser les seeks sur HDD/VHDX.
-    batch.sort_unstable_by_key(|f| (f.first_lcn, f.cursor_idx));
-
-    // SAFETY: Création d'un unique port IOCP pour tout le lot de lectures directes.
-    let raw_iocp =
-        unsafe { CreateIoCompletionPort(INVALID_HANDLE_VALUE, HANDLE::default(), 0, 1) }
-            .map_err(|e| WinError::from_windows("CreateIoCompletionPort(stage)", e))?;
-    // SAFETY: `raw_iocp` est un handle IOCP valide fraîchement créé.
-    let iocp = unsafe { OwnedHandle::from_raw(raw_iocp, "CreateIoCompletionPort(stage)")? };
-
-    let mut tasks: Vec<StageReadTask> = Vec::with_capacity(batch.len() * 2);
-    for (batch_idx, file) in batch.iter_mut().enumerate() {
-        let handle = file.handle.as_ref().expect("stage handle open");
-        // SAFETY: Associe le handle `OVERLAPPED` au port IOCP du lot.
-        unsafe { CreateIoCompletionPort(handle.raw(), iocp.raw(), batch_idx, 0) }
-            .map_err(|e| WinError::from_windows("CreateIoCompletionPort(stage file)", e))?;
-
-        let mut pos = 0usize;
-        let mut task_count = 0usize;
-        while pos < file.file_len {
-            let logical_len = (file.file_len - pos).min(STAGE_ASYNC_CHUNK_BYTES);
-            let req_len = round_up_usize(logical_len, SECTOR_ALIGNMENT);
-            tasks.push(StageReadTask {
-                batch_idx,
-                slab_offset: file.slab_offset + pos,
-                file_offset: pos as u64,
-                logical_len,
-                req_len,
-            });
-            pos += logical_len;
-            task_count += 1;
-        }
-        file.remaining_tasks = task_count;
-    }
-
-    let slot_count = STAGE_READ_QD.min(tasks.len());
-    let mut slots: Box<[StageSlot]> = (0..slot_count)
-        .map(|slot_idx| StageSlot {
-            // SAFETY: `OVERLAPPED` est un POD C zéro-initialisable.
-            overlapped: unsafe { zeroed() },
-            slot_idx,
-            task_idx: 0,
-        })
-        .collect::<Vec<_>>()
-        .into_boxed_slice();
-
-    let slab_base = slab.as_mut_ptr();
-    let slots_base = slots.as_mut_ptr();
-    let mut next_task = 0usize;
-    let mut in_flight = 0usize;
-
-    for slot_idx in 0..slot_count {
-        let task = &tasks[next_task];
-        let handle = batch[task.batch_idx]
-            .handle
-            .as_ref()
-            .expect("stage handle open");
-        // SAFETY: `slot_idx < slot_count`; le slot est inactif et la plage slab de `task` est disjointe.
-        let slot_ptr = unsafe { slots_base.add(slot_idx) };
-        // SAFETY: Voir préconditions ci-dessus.
-        if let Err(err) = unsafe { submit_stage_read(handle, slab_base, slot_ptr, next_task, task) }
-        {
-            cancel_and_drain_stage(batch, &iocp, in_flight);
-            return Err(err);
-        }
-        next_task += 1;
-        in_flight += 1;
-    }
-
-    while in_flight > 0 {
-        let mut transferred: u32 = 0;
-        let mut key: usize = 0;
-        let mut ov_ptr: *mut OVERLAPPED = ptr::null_mut();
-
-        // SAFETY: `iocp` est valide et les variables de sortie sont initialisées.
-        let status = unsafe {
-            GetQueuedCompletionStatus(
-                iocp.raw(),
-                &mut transferred,
-                &mut key,
-                &mut ov_ptr,
-                INFINITE,
-            )
-        };
-
-        if let Err(err) = status {
-            if !ov_ptr.is_null() {
-                in_flight -= 1;
-                if WIN32_ERROR::from_error(&err) == Some(ERROR_HANDLE_EOF) {
-                    // SAFETY: `OVERLAPPED` est à l'offset 0 de `StageSlot` (`#[repr(C)]`) et cet I/O vient de se terminer.
-                    let completed = unsafe { &*ov_ptr.cast::<StageSlot>() };
-                    let task = &tasks[completed.task_idx];
-                    let file = &mut batch[task.batch_idx];
-                    file.remaining_tasks = file.remaining_tasks.saturating_sub(1);
-                    if file.remaining_tasks == 0 {
-                        file.handle = None;
-                    }
-                    if next_task < tasks.len() {
-                        let next_t = &tasks[next_task];
-                        let h = batch[next_t.batch_idx]
-                            .handle
-                            .as_ref()
-                            .expect("stage handle open");
-                        // SAFETY: `completed.slot_idx < slot_count` et le slot vient d'être complété.
-                        let slot_ptr = unsafe { slots_base.add(completed.slot_idx) };
-                        let sub_res = {
-                            // SAFETY: Le slot est libre et la plage slab de `next_t` est disjointe.
-                            unsafe { submit_stage_read(h, slab_base, slot_ptr, next_task, next_t) }
-                        };
-                        if let Err(sub_err) = sub_res {
-                            cancel_and_drain_stage(batch, &iocp, in_flight);
-                            return Err(sub_err);
-                        }
-                        next_task += 1;
-                        in_flight += 1;
-                    }
-                    continue;
-                }
-            }
-            cancel_and_drain_stage(batch, &iocp, in_flight);
-            return Err(WinError::from_windows("GetQueuedCompletionStatus(stage)", err).into());
-        }
-
-        if ov_ptr.is_null() {
-            cancel_and_drain_stage(batch, &iocp, in_flight);
-            return Err(WinError::InvalidHandle {
-                context: "GetQueuedCompletionStatus(stage null overlapped)",
-            }
-            .into());
-        }
-
-        in_flight -= 1;
-        // SAFETY: `OVERLAPPED` est à l'offset 0 de `StageSlot` (`#[repr(C)]`) et cet I/O vient d'être complété.
-        let (slot_idx, task_idx) = unsafe {
-            let s = &*ov_ptr.cast::<StageSlot>();
-            (s.slot_idx, s.task_idx)
-        };
-        let completed_task = &tasks[task_idx];
-        let valid = (transferred as usize).min(completed_task.logical_len);
-        let file = &mut batch[completed_task.batch_idx];
-        file.bytes_read = file.bytes_read.saturating_add(valid);
-        file.remaining_tasks = file.remaining_tasks.saturating_sub(1);
-        if file.remaining_tasks == 0 {
-            file.handle = None;
-        }
-
-        if next_task < tasks.len() {
-            let next_t = &tasks[next_task];
-            let handle = batch[next_t.batch_idx]
-                .handle
-                .as_ref()
-                .expect("stage handle open");
-            // SAFETY: `slot_idx < slot_count` et le slot vient d'être complété.
-            let slot_ptr = unsafe { slots_base.add(slot_idx) };
-            let sub_res = {
-                // SAFETY: Le slot est libre et la plage slab de `next_t` est disjointe.
-                unsafe { submit_stage_read(handle, slab_base, slot_ptr, next_task, next_t) }
-            };
-            if let Err(err) = sub_res {
-                cancel_and_drain_stage(batch, &iocp, in_flight);
-                return Err(err);
-            }
-            next_task += 1;
-            in_flight += 1;
-        }
-    }
-
-    for file in batch.drain(..) {
-        wave.push((file.cursor_idx, file.slab_offset, file.bytes_read));
-    }
-    Ok(())
-}
-
 fn copy_staged_slice_to_dst(
     entry: &WorkEntry,
     data: &[u8],
@@ -1646,8 +1291,21 @@ fn copy_staged_slice_to_dst(
     let dst_wide = to_wide_null(&entry.dst);
 
     let tmp_handle = open_tmp_handle(&tmp_wide, FILE_FLAG_SEQUENTIAL_SCAN)?;
+    if data.len() >= 64 * 1024 {
+        let alloc_info = FILE_ALLOCATION_INFO {
+            AllocationSize: i64::try_from(data.len()).unwrap_or(i64::MAX),
+        };
+        // SAFETY: `alloc_info` correspond exactement au layout `FILE_ALLOCATION_INFO`.
+        let _ = unsafe {
+            SetFileInformationByHandle(
+                tmp_handle.raw(),
+                FileAllocationInfo,
+                (&alloc_info as *const FILE_ALLOCATION_INFO).cast::<c_void>(),
+                size_of::<FILE_ALLOCATION_INFO>() as u32,
+            )
+        };
+    }
     if !data.is_empty() {
-        set_allocation_size(&tmp_handle, data.len() as u64);
         if let Err(err) = write_all_sync(&tmp_handle, data) {
             drop(tmp_handle);
             let _ = fs::remove_file(&tmp_ext);
@@ -1684,36 +1342,26 @@ fn run_hdd_ram_staged_waves(
     }
 
     let ram_budget = query_ram_staging_budget();
-    let total_aligned: u64 = items
-        .iter()
-        .map(|e| round_up_u64(e.meta.size, SECTOR_ALIGNMENT as u64))
-        .sum();
-    let slab_cap = usize::try_from(total_aligned)
+    let total_bytes: u64 = items.iter().map(|e| e.meta.size).sum();
+    let slab_cap = usize::try_from(total_bytes)
         .unwrap_or(ram_budget)
         .min(ram_budget);
     let mut slab = StagingSlab::new(slab_cap);
 
     let mut cursor = 0usize;
     let mut wave: Vec<(usize, usize, usize)> = Vec::new();
-    let mut async_batch: Vec<AsyncStageFile> = Vec::with_capacity(STAGE_LCN_BATCH_MAX);
 
     while cursor < items.len() {
         wave.clear();
-        async_batch.clear();
         let mut slab_offset = 0usize;
 
-        // Phase 1: Lecture pure (0 écriture disque) — DMA NO_BUFFERING trié par LCN (QD=4) + fallback buffered < 64 KiB.
+        // Phase 1: Lecture purement séquentielle (1 seul thread, 0 écriture disque) pour éliminer les seeks HDD.
         while cursor < items.len() {
             let entry = &items[cursor];
             let file_len = usize::try_from(entry.meta.size).unwrap_or(usize::MAX);
-            let aligned_len = if file_len == 0 {
-                0
-            } else {
-                round_up_usize(file_len, SECTOR_ALIGNMENT)
-            };
 
-            if aligned_len > slab.len() {
-                if !wave.is_empty() || !async_batch.is_empty() {
+            if file_len > slab.len() {
+                if !wave.is_empty() {
                     break;
                 }
                 let copied = copy_file_buffered_from_handle(entry, None, verify_blake3)?;
@@ -1723,87 +1371,39 @@ fn run_hdd_ram_staged_waves(
                 continue;
             }
 
-            if slab_offset.saturating_add(aligned_len) > slab.len() {
+            if slab_offset.saturating_add(file_len) > slab.len() {
                 break;
             }
 
-            if file_len == 0 {
-                wave.push((cursor, slab_offset, 0));
-                cursor += 1;
-                continue;
-            }
-
-            let can_direct = file_len >= STAGE_ASYNC_MIN_BYTES
-                && (entry.meta.attrs & STAGE_NON_DIRECT_ATTR_MASK) == 0;
-
-            if can_direct {
+            let actual_len = if file_len == 0 {
+                0
+            } else {
                 let src_wide = to_wide_null(&entry.src);
-                // SAFETY: `src_wide` est NUL-terminé; ouverture directe sans polluer le Cache Manager.
-                let direct_open = unsafe {
+                // SAFETY: `src_wide` est NUL-terminé; lecture séquentielle sans concurrence disque.
+                let raw_src = unsafe {
                     CreateFileW(
                         PCWSTR(src_wide.as_ptr()),
                         GENERIC_READ.0,
                         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                         None,
                         OPEN_EXISTING,
-                        FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED,
+                        FILE_FLAG_SEQUENTIAL_SCAN,
                         HANDLE::default(),
                     )
-                };
-
-                if let Ok(raw_src) = direct_open {
-                    // SAFETY: `raw_src` est un handle valide retourné par `CreateFileW`.
-                    let src_handle =
-                        unsafe { OwnedHandle::from_raw(raw_src, "CreateFileW(src stage direct)")? };
-                    let first_lcn = query_first_lcn(&src_handle);
-                    async_batch.push(AsyncStageFile {
-                        cursor_idx: cursor,
-                        slab_offset,
-                        file_len,
-                        first_lcn,
-                        handle: Some(src_handle),
-                        remaining_tasks: 0,
-                        bytes_read: 0,
-                    });
-                    slab_offset += aligned_len;
-                    cursor += 1;
-
-                    if async_batch.len() >= STAGE_LCN_BATCH_MAX {
-                        execute_stage_async_batch(&mut slab, &mut async_batch, &mut wave)?;
-                    }
-                    continue;
                 }
-            }
+                .map_err(|e| WinError::from_windows("CreateFileW(src stage)", e))?;
+                // SAFETY: `raw_src` est un handle valide.
+                let src_handle =
+                    unsafe { OwnedHandle::from_raw(raw_src, "CreateFileW(src stage)")? };
+                read_exact_sync(
+                    &src_handle,
+                    &mut slab.as_mut_slice()[slab_offset..slab_offset + file_len],
+                )?
+            };
 
-            // Fallback buffered pour petits fichiers (< 64 KiB), compressés/sparse/chiffrés ou échec NO_BUFFERING.
-            let src_wide = to_wide_null(&entry.src);
-            // SAFETY: `src_wide` est NUL-terminé; lecture séquentielle buffered.
-            let raw_src = unsafe {
-                CreateFileW(
-                    PCWSTR(src_wide.as_ptr()),
-                    GENERIC_READ.0,
-                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                    None,
-                    OPEN_EXISTING,
-                    FILE_FLAG_SEQUENTIAL_SCAN,
-                    HANDLE::default(),
-                )
-            }
-            .map_err(|e| WinError::from_windows("CreateFileW(src stage)", e))?;
-            // SAFETY: `raw_src` est un handle valide.
-            let src_handle =
-                unsafe { OwnedHandle::from_raw(raw_src, "CreateFileW(src stage)")? };
-            let actual_len = read_exact_sync(
-                &src_handle,
-                &mut slab.as_mut_slice()[slab_offset..slab_offset + file_len],
-            )?;
             wave.push((cursor, slab_offset, actual_len));
-            slab_offset += aligned_len;
+            slab_offset += actual_len;
             cursor += 1;
-        }
-
-        if !async_batch.is_empty() {
-            execute_stage_async_batch(&mut slab, &mut async_batch, &mut wave)?;
         }
 
         if wave.is_empty() {
@@ -1815,11 +1415,8 @@ fn run_hdd_ram_staged_waves(
         pool.install(|| -> CopyResult<()> {
             wave.par_iter()
                 .try_for_each(|&(idx, off, len)| -> CopyResult<()> {
-                    let copied = copy_staged_slice_to_dst(
-                        &items[idx],
-                        &slab_view[off..off + len],
-                        verify_blake3,
-                    )?;
+                    let copied =
+                        copy_staged_slice_to_dst(&items[idx], &slab_view[off..off + len], verify_blake3)?;
                     files_copied.fetch_add(1, Ordering::Relaxed);
                     bytes_copied.fetch_add(copied, Ordering::Relaxed);
                     Ok(())
