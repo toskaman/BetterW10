@@ -194,7 +194,7 @@ def main() -> int:
     parser.add_argument("--baseline", help="Optional explicit baseline JSON", default=None)
     parser.add_argument("--results-dir", default="benchmarks/results", help="Results directory")
     parser.add_argument("--report-out", default=None, help="Optional Markdown report path")
-    parser.add_argument("--require-improvement", action="store_true", help="Require >=2% p95 gain or >=5% RAM gain vs baseline")
+    parser.add_argument("--require-improvement", action="store_true", help="Require >=2%% p95 gain or >=5%% RAM gain vs baseline")
     args = parser.parse_args()
 
     passed, report = compare(args.candidate, args.baseline, args.results_dir, args.require_improvement)
