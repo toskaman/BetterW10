@@ -15,10 +15,11 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use win_safe::{has_avx2, WinError};
 use windows::Win32::Storage::FileSystem::{
-    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    FILE_FLAG_SEQUENTIAL_SCAN, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
 };
 
 const PARALLEL_CHUNK_BYTES: usize = 4 * 1024 * 1024;
+const STREAM_CHUNK_BYTES: usize = 2 * 1024 * 1024;
 const EVTX_MAGIC: &[u8; 8] = b"ElfFile\0";
 const EVTX_MIN_HEADER_BYTES: usize = 4096;
 
@@ -68,6 +69,7 @@ impl SafeFileBuffer {
         if let Ok(file) = OpenOptions::new()
             .read(true)
             .share_mode(exclusive_read_share)
+            .custom_flags(FILE_FLAG_SEQUENTIAL_SCAN.0)
             .open(path)
         {
             let len = file
@@ -90,6 +92,7 @@ impl SafeFileBuffer {
         let mut file = OpenOptions::new()
             .read(true)
             .share_mode(full_share)
+            .custom_flags(FILE_FLAG_SEQUENTIAL_SCAN.0)
             .open(path)
             .map_err(|source| ParseError::Io {
                 path: path.display().to_string(),
@@ -139,11 +142,169 @@ pub enum SearchEngine {
 
 #[inline]
 pub fn best_search_engine() -> SearchEngine {
-    if has_avx2() {
-        SearchEngine::Avx2
-    } else {
-        SearchEngine::Memchr
+    // memchr::memmem::Finder sélectionne déjà AVX2/SSE2 optimal sans défauts de page mmap aléatoires.
+    SearchEngine::Memchr
+}
+
+#[inline]
+fn count_overlapping_with_finder(haystack: &[u8], finder: &memmem::Finder<'_>) -> usize {
+    let needle_len = finder.needle().len();
+    if needle_len == 0 || needle_len > haystack.len() {
+        return 0;
     }
+    let mut count = 0usize;
+    let mut start = 0usize;
+    while let Some(rel) = finder.find(&haystack[start..]) {
+        count += 1;
+        start += rel + 1;
+    }
+    count
+}
+
+fn read_exact_or_eof(file: &mut File, dst: &mut [u8]) -> std::io::Result<usize> {
+    let mut filled = 0usize;
+    while filled < dst.len() {
+        let n = file.read(&mut dst[filled..])?;
+        if n == 0 {
+            break;
+        }
+        filled += n;
+    }
+    Ok(filled)
+}
+
+pub fn count_matches_streaming(
+    files: &[PathBuf],
+    needle: &[u8],
+    chunk_bytes: usize,
+) -> ParseResult<(u64, usize, usize)> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{mpsc, Mutex};
+
+    if needle.is_empty() || files.is_empty() {
+        return Ok((0, 0, 0));
+    }
+
+    let chunk_cap = chunk_bytes.max(needle.len().saturating_mul(2));
+    let overlap = needle.len() - 1;
+    let ring_size = 10usize;
+    let worker_count = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2)
+        .clamp(1, 4);
+
+    let (tx_work, rx_work) = mpsc::sync_channel::<(Vec<u8>, usize)>(ring_size);
+    let (tx_free, rx_free) = mpsc::sync_channel::<Vec<u8>>(ring_size);
+    for _ in 0..ring_size {
+        let _ = tx_free.send(vec![0u8; chunk_cap + overlap]);
+    }
+
+    let total_matches = AtomicUsize::new(0);
+    let rx_work_shared = Mutex::new(rx_work);
+    let finder = memmem::Finder::new(needle);
+    let full_share = FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0 | FILE_SHARE_DELETE.0;
+
+    let (bytes_scanned, non_empty_files) = std::thread::scope(|scope| -> ParseResult<(u64, usize)> {
+        let mut handles = Vec::with_capacity(worker_count);
+        for _ in 0..worker_count {
+            let rx_work_ref = &rx_work_shared;
+            let tx_free_ref = tx_free.clone();
+            let total_ref = &total_matches;
+            let finder_ref = &finder;
+            handles.push(scope.spawn(move || loop {
+                let job = {
+                    let guard = rx_work_ref.lock().expect("work rx mutex");
+                    guard.recv()
+                };
+                let Ok((buf, valid_len)) = job else {
+                    break;
+                };
+                let hits = count_overlapping_with_finder(&buf[..valid_len], finder_ref);
+                total_ref.fetch_add(hits, Ordering::Relaxed);
+                let _ = tx_free_ref.send(buf);
+            }));
+        }
+        drop(tx_free);
+
+        let mut total_bytes = 0u64;
+        let mut scanned_files = 0usize;
+        let mut tail_buf = vec![0u8; overlap];
+
+        let read_loop_res: ParseResult<()> = (|| {
+            for file_path in files {
+                let mut file = OpenOptions::new()
+                    .read(true)
+                    .share_mode(full_share)
+                    .custom_flags(FILE_FLAG_SEQUENTIAL_SCAN.0)
+                    .open(file_path)
+                    .map_err(|source| ParseError::Io {
+                        path: file_path.display().to_string(),
+                        source,
+                    })?;
+
+                let mut has_tail = false;
+                let mut file_has_bytes = false;
+
+                loop {
+                    let mut buf = rx_free
+                        .recv()
+                        .unwrap_or_else(|_| vec![0u8; chunk_cap + overlap]);
+                    let prefix_len = if has_tail && overlap > 0 {
+                        buf[..overlap].copy_from_slice(&tail_buf);
+                        overlap
+                    } else {
+                        0
+                    };
+
+                    let n_read = read_exact_or_eof(
+                        &mut file,
+                        &mut buf[prefix_len..prefix_len + chunk_cap],
+                    )
+                    .map_err(|source| ParseError::Io {
+                        path: file_path.display().to_string(),
+                        source,
+                    })?;
+
+                    if n_read == 0 {
+                        break;
+                    }
+
+                    file_has_bytes = true;
+                    total_bytes = total_bytes.saturating_add(n_read as u64);
+                    let valid_len = prefix_len + n_read;
+
+                    if n_read == chunk_cap && overlap > 0 {
+                        tail_buf.copy_from_slice(&buf[valid_len - overlap..valid_len]);
+                        has_tail = true;
+                    } else {
+                        has_tail = false;
+                    }
+
+                    if tx_work.send((buf, valid_len)).is_err() {
+                        break;
+                    }
+                }
+
+                if file_has_bytes {
+                    scanned_files += 1;
+                }
+            }
+            Ok(())
+        })();
+
+        drop(tx_work);
+        for h in handles {
+            let _ = h.join();
+        }
+        read_loop_res?;
+        Ok((total_bytes, scanned_files))
+    })?;
+
+    Ok((
+        bytes_scanned,
+        non_empty_files,
+        total_matches.load(Ordering::Relaxed),
+    ))
 }
 
 pub fn find_all_offsets(haystack: &[u8], needle: &[u8], engine: SearchEngine) -> Vec<usize> {
@@ -334,8 +495,32 @@ pub fn search_path(
     let engine = best_search_engine();
     let needle = pattern.as_bytes();
 
-    type FileSearchBatch = Vec<ParseResult<(u64, BufferAccessMode, usize, Vec<SearchHit>)>>;
     let files = collect_target_files(path, None)?;
+    if count_only || max_hits == 0 {
+        let (bytes_scanned, snapshot_files, total_matches) =
+            count_matches_streaming(&files, needle, STREAM_CHUNK_BYTES)?;
+        let elapsed_secs = start.elapsed().as_secs_f64();
+        let throughput_gib_s = if elapsed_secs > 0.0 {
+            (bytes_scanned as f64 / (1024.0 * 1024.0 * 1024.0)) / elapsed_secs
+        } else {
+            0.0
+        };
+        return Ok(SearchReport {
+            path: path.display().to_string(),
+            pattern: pattern.to_string(),
+            engine,
+            files_scanned: files.len(),
+            bytes_scanned,
+            mmap_files: 0,
+            snapshot_files,
+            total_matches,
+            elapsed_ms: elapsed_secs * 1000.0,
+            throughput_gib_s,
+            hits: Vec::new(),
+        });
+    }
+
+    type FileSearchBatch = Vec<ParseResult<(u64, BufferAccessMode, usize, Vec<SearchHit>)>>;
     let per_file: FileSearchBatch = files
         .par_iter()
         .map(|file_path| {
@@ -725,6 +910,41 @@ mod tests {
         assert_eq!(memchr_hits, scalar);
         assert_eq!(avx2_hits, scalar);
         assert_eq!(par_hits, scalar);
+    }
+
+    #[test]
+    fn streaming_count_matches_scalar_across_chunk_boundaries() {
+        let id = TEST_ID.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "win_turbo_fast_parse_stream_{}_{}",
+            std::process::id(),
+            id
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let f1 = dir.join("a.log");
+        let f2 = dir.join("b.log");
+
+        // Trigger overlapping matches right across small 64-byte chunk boundary.
+        let mut p1 = vec![b'a'; 200];
+        p1[62..67].copy_from_slice(b"ERROR");
+        p1[126..131].copy_from_slice(b"ERROR");
+        fs::write(&f1, &p1).unwrap();
+
+        let p2 = b"aaaaaERRORaaaaa";
+        fs::write(&f2, p2).unwrap();
+
+        let expected_err = find_all_offsets_scalar(&p1, b"ERROR").len()
+            + find_all_offsets_scalar(p2, b"ERROR").len();
+        let (_, _, got_err) =
+            count_matches_streaming(&[f1.clone(), f2.clone()], b"ERROR", 64).unwrap();
+        assert_eq!(got_err, expected_err);
+
+        let expected_aa = find_all_offsets_scalar(&p1, b"aa").len()
+            + find_all_offsets_scalar(p2, b"aa").len();
+        let (_, _, got_aa) = count_matches_streaming(&[f1, f2], b"aa", 64).unwrap();
+        assert_eq!(got_aa, expected_aa);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
