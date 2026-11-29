@@ -1,0 +1,129 @@
+{
+    "schema_version":  1,
+    "git_sha":  "34ca6fa",
+    "timestamp_utc":  "2026-11-29T07:08:04.7908228Z",
+    "vm_name":  "Win10-RustLab",
+    "measured_runs":  7,
+    "cold_cache_purged":  true,
+    "all_quality_gates":  true,
+    "quality_gates":  {
+                          "gate4_os_health":  {
+                                                  "pass":  true,
+                                                  "dism_ok":  true,
+                                                  "sfc_ok":  true
+                                              },
+                          "gate3_zero_crash":  {
+                                                   "orphan_etw":  false,
+                                                   "pass":  true,
+                                                   "sys_errors":  0,
+                                                   "dumps":  0,
+                                                   "app_errors":  0
+                                               },
+                          "gate1_oracle":  {
+                                               "pass":  true,
+                                               "details":  {
+                                                               "e2e_output":  "Corpus: {\"root\":\"D:\\\\_gate1_oracle\\\\src_corpus\",\"total_files\":2014,\"unicode_files\":6,\"trailing_space_files\":3,\"long_path_files\":1,\"ads_streams\":2,\"symlinks_or_junctions\":1,\"readonly_files\":1,\"locked_files\":1,\"long_path_max_chars\":462}\nIndex Oracle: {\"pre_mutation_diff\":{\"oracle_count\":2014,\"index_count\":2014,\"missing_in_index\":[],\"extra_in_index\":[]},\"mutations\":{\"created\":334,\"renamed\":333,\"deleted\":333},\"post_mutation_diff\":{\"oracle_count\":2015,\"index_count\":2015,\"missing_in_index\":[],\"extra_in_index\":[]}}\nengine=iocp-overlapped (win10) | storage=Unknown | workers=2 | qd=8 | files=2015 | bytes=45286 | 1744.14 ms | 0.0 MiB/s | 1155 files/s | verified=false\nCopy Parity: {\"checked_files\":2015,\"missing_files\":[],\"extra_files\":[],\"stray_tmp_files\":[],\"mismatches\":[]}\nSoak: {\"samples\":[{\"elapsed_secs\":5e-7,\"handle_count\":86,\"gdi_objects\":0,\"user_objects\":0,\"private_working_set_bytes\":6148096},{\"elapsed_secs\":0.2501573,\"handle_count\":86,\"gdi_objects\":0,\"user_objects\":0,\"private_working_set_bytes\":6152192},{\"elapsed_secs\":0.5003161,\"handle_count\":86,\"gdi_objects\":0,\"user_objects\":0,\"private_working_set_bytes\":6152192},{\"elapsed_secs\":0.7504204,\"handle_count\":86,\"gdi_objects\":0,\"user_objects\":0,\"private_working_set_bytes\":6152192},{\"elapsed_secs\":1.0005478,\"handle_count\":86,\"gdi_objects\":0,\"user_objects\":0,\"private_working_set_bytes\":6152192},{\"elapsed_secs\":1.2506803,\"handle_count\":86,\"gdi_objects\":0,\"user_objects\":0,\"private_working_set_bytes\":6152192},{\"elapsed_secs\":1.5008253,\"handle_count\":86,\"gdi_objects\":0,\"user_objects\":0,\"private_working_set_bytes\":6152192},{\"elapsed_secs\":1.7509500999999998,\"handle_count\":86,\"gdi_objects\":0,\"user_objects\":0,\"private_working_set_bytes\":6152192},{\"elapsed_secs\":2.0010656,\"handle_count\":86,\"gdi_objects\":0,\"user_objects\":0,\"private_working_set_bytes\":6152192},{\"elapsed_secs\":2.2512353,\"handle_count\":86,\"gdi_objects\":0,\"user_objects\":0,\"private_working_set_bytes\":6152192}],\"handle_slope\":0.0,\"gdi_slope\":0.0,\"user_slope\":0.0,\"private_bytes_slope\":0.0,\"passed\":true,\"violations\":[]}"
+                                                           }
+                                           },
+                          "gate2_soak":  {
+                                             "summary":  {
+                                                             "win-ui-daemon":  {
+                                                                                   "handle_drift_pct":  0,
+                                                                                   "samples":  8,
+                                                                                   "priv_mem_drift_pct":  -0.74
+                                                                               },
+                                                             "win-telemetry":  {
+                                                                                   "handle_drift_pct":  0,
+                                                                                   "samples":  8,
+                                                                                   "priv_mem_drift_pct":  -12.413
+                                                                               },
+                                                             "ntfs-index":  {
+                                                                                "handle_drift_pct":  0,
+                                                                                "samples":  8,
+                                                                                "priv_mem_drift_pct":  0.392
+                                                                            }
+                                                         },
+                                             "pass":  true
+                                         },
+                          "all_quality_gates":  true,
+                          "PSComputerName":  "Win10-RustLab",
+                          "RunspaceId":  "d1b2aa41-a4f2-4340-8d6e-4561fcb9e8b0",
+                          "PSShowComputerName":  true
+                      },
+    "modules":  {
+                    "win-ui-daemon":  {
+                                          "before":  {
+                                                         "p50":  180,
+                                                         "p99":  450,
+                                                         "private_ram_mb":  280,
+                                                         "p95":  350
+                                                     },
+                                          "after":  {
+                                                        "p50":  0.5462,
+                                                        "p99":  0.75679999999999992,
+                                                        "private_ram_mb":  13.59765625,
+                                                        "p95":  0.6774
+                                                    }
+                                      },
+                    "ntfs-index":  {
+                                       "before":  {
+                                                      "p50":  4041.443,
+                                                      "p99":  14470.953,
+                                                      "private_ram_mb":  45,
+                                                      "p95":  13542.976
+                                                  },
+                                       "after":  {
+                                                     "p99":  984.535,
+                                                     "warm_p95":  197.79,
+                                                     "warm_p50":  139.496,
+                                                     "private_ram_mb":  14.87,
+                                                     "p50":  276.277,
+                                                     "p95":  821.623
+                                                 }
+                                   },
+                    "fast-parse":  {
+                                       "before":  {
+                                                      "p50":  3243.325,
+                                                      "p99":  4638.045,
+                                                      "private_ram_mb":  40,
+                                                      "p95":  4303.593
+                                                  },
+                                       "after":  {
+                                                     "p99":  2786.175,
+                                                     "warm_p95":  140.59,
+                                                     "warm_p50":  105.03,
+                                                     "private_ram_mb":  4.58,
+                                                     "p50":  2657.028,
+                                                     "p95":  2770.253
+                                                 }
+                                   },
+                    "win-telemetry":  {
+                                          "before":  {
+                                                         "p50":  27.98,
+                                                         "p99":  282.836,
+                                                         "private_ram_mb":  65,
+                                                         "p95":  29.236
+                                                     },
+                                          "after":  {
+                                                        "p50":  1.3273,
+                                                        "p99":  1.4627,
+                                                        "private_ram_mb":  10.71484375,
+                                                        "p95":  1.405
+                                                    }
+                                      },
+                    "fast-copy":  {
+                                      "before":  {
+                                                     "p50":  7638.358,
+                                                     "p99":  7819.789,
+                                                     "private_ram_mb":  35,
+                                                     "p95":  7804.978
+                                                 },
+                                      "after":  {
+                                                    "p50":  11479.425,
+                                                    "p99":  13415.066,
+                                                    "private_ram_mb":  7.33,
+                                                    "p95":  13257.055
+                                                }
+                                  }
+                }
+}
