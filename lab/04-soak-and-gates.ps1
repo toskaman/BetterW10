@@ -18,6 +18,27 @@ param(
 $ErrorActionPreference = "Stop"
 Set-StrictMode -Version Latest
 
+function Remove-TreeSafe {
+    param([string]$Path)
+    if (-not (Test-Path -LiteralPath $Path)) { return }
+    $lp = if ($Path.StartsWith("\\?\")) { $Path } else { "\\?\$Path" }
+    # Clear ReadOnly attributes if present (robocopy/hostile corpus), then remove using \\?\ long-path prefix
+    $prevPref = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    cmd /c "attrib -r `"$lp\*`" /s /d >nul 2>nul & rd /s /q `"$lp`" >nul 2>nul" | Out-Null
+    $ErrorActionPreference = $prevPref
+    if (Test-Path -LiteralPath $Path) {
+        $emptyDir = Join-Path ([System.IO.Path]::GetDirectoryName($Path)) ("_empty_" + [System.Guid]::NewGuid().ToString("N").Substring(0, 8))
+        New-Item -ItemType Directory -Path $emptyDir -Force | Out-Null
+        $ErrorActionPreference = "Continue"
+        & robocopy.exe $emptyDir $Path /MIR /NFL /NDL /NJH /NJS /NC /NS /NP >$null 2>$null
+        $ErrorActionPreference = $prevPref
+        Remove-Item -LiteralPath $emptyDir -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $Path -Force -Recurse -ErrorAction SilentlyContinue
+    }
+    $global:LASTEXITCODE = 0
+}
+
 function Get-LinearSlopePercent {
     param([double[]]$Values)
     $n = $Values.Count
@@ -50,7 +71,7 @@ $gate1Pass = $true
 $gate1Details = @{}
 $e2eExe = Join-Path $BinDir "tests-e2e.exe"
 $oracleWork = "D:\_gate1_oracle"
-if (Test-Path -LiteralPath $oracleWork) { cmd /c rd /s /q "$oracleWork" }
+Remove-TreeSafe -Path $oracleWork
 New-Item -ItemType Directory -Path $oracleWork -Force | Out-Null
 
 try {
@@ -79,7 +100,7 @@ try {
         if ($LASTEXITCODE -ne 0) { $gate1Pass = $false }
     }
 } finally {
-    if (Test-Path -LiteralPath $oracleWork) { cmd /c rd /s /q "$oracleWork" }
+    Remove-TreeSafe -Path $oracleWork
 }
 
 # ----------------------------------------------------------------------------
@@ -87,7 +108,7 @@ try {
 # ----------------------------------------------------------------------------
 Write-Host "[GATE 2] Running ${SoakMinutes}m concurrent soak test..." -ForegroundColor Cyan
 $soakRoot = "D:\_gate2_soak"
-if (Test-Path -LiteralPath $soakRoot) { cmd /c rd /s /q "$soakRoot" }
+Remove-TreeSafe -Path $soakRoot
 New-Item -ItemType Directory -Path $soakRoot -Force | Out-Null
 
 $procs = @()
@@ -160,7 +181,7 @@ finally {
             Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
         }
     }
-    if (Test-Path -LiteralPath $soakRoot) { cmd /c rd /s /q "$soakRoot" }
+    Remove-TreeSafe -Path $soakRoot
 }
 
 # ----------------------------------------------------------------------------
