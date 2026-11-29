@@ -62,6 +62,7 @@ try {
 
     & "$relDir\fast-copy.exe" copy "$trainTmp\src" "$trainTmp\dst" --verify-blake3 --json | Out-Null
     & "$relDir\fast-parse.exe" search "$trainTmp\src" "ERROR" --count-only --json | Out-Null
+    & "$relDir\ntfs-index.exe" scan --volume C --pattern ntoskrnl --limit 10 --json | Out-Null
     & "$relDir\win-telemetry.exe" bench --seconds 2 --hz 5 --json | Out-Null
     & "$relDir\win-ui-daemon.exe" --bench-cycles 100 --json | Out-Null
     Remove-Item -LiteralPath $trainTmp -Recurse -Force -ErrorAction SilentlyContinue
@@ -90,7 +91,7 @@ try {
     }
 
     if ($RunVmBenchmark) {
-        & (Join-Path $PSScriptRoot "03-run-cycle.ps1") -TargetBinDir (Join-Path $TargetDir "release-pgo") -RequireImprovement
+        & (Join-Path $PSScriptRoot "03-run-cycle.ps1") -TargetBinDir (Join-Path $TargetDir "release-pgo") -SoakMinutes 2 -MeasuredRuns 7 -CorpusScale 0.1 -RequireImprovement
     }
 }
 finally {
