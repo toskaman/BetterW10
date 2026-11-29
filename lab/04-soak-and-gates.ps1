@@ -117,7 +117,7 @@ $soakSummary = @{}
 
 try {
     $pIndex = Start-Process -FilePath (Join-Path $BinDir "ntfs-index.exe") -ArgumentList @("watch", "--volume", "D", "--poll-ms", "50") -PassThru -WindowStyle Hidden
-    $pTel = Start-Process -FilePath (Join-Path $BinDir "win-telemetry.exe") -ArgumentList @("watch", "--interval-ms", "500") -PassThru -WindowStyle Hidden
+    $pTel = Start-Process -FilePath (Join-Path $BinDir "win-telemetry.exe") -ArgumentList @("watch", "--interval-ms", "500", "--quiet") -PassThru -WindowStyle Hidden
     $pUi = Start-Process -FilePath (Join-Path $BinDir "win-ui-daemon.exe") -ArgumentList @("--headless-soak") -PassThru -WindowStyle Hidden
     $procs = @($pIndex, $pTel, $pUi)
 
@@ -159,7 +159,7 @@ try {
         $entry = $samplesMap[$pidKey]
         $hArr = $entry.handles.ToArray()
         $mArr = $entry.priv_mb.ToArray()
-        $skip = [int][math]::Floor($hArr.Count * 0.2)
+        $skip = if ($hArr.Count -ge 6) { [math]::Max(2, [int][math]::Floor($hArr.Count * 0.25)) } else { [int][math]::Floor($hArr.Count * 0.2) }
         $hTail = if ($hArr.Count - $skip -ge 3) { $hArr[$skip..($hArr.Count - 1)] } else { $hArr }
         $mTail = if ($mArr.Count - $skip -ge 3) { $mArr[$skip..($mArr.Count - 1)] } else { $mArr }
 

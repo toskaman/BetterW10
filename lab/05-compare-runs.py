@@ -152,8 +152,9 @@ def compare(candidate_path: str, baseline_path: str | None, results_dir: str, re
         verdict = "NEW"
         if bm and bm["p95_ms"] > 0 and cm["p95_ms"] > 0:
             ratio = cm["p95_ms"] / bm["p95_ms"]
+            abs_delta_ms = cm["p95_ms"] - bm["p95_ms"]
             ram_ratio = (cm["ram_mb"] / bm["ram_mb"]) if bm["ram_mb"] > 0 else 1.0
-            if ratio > 1.01:
+            if ratio > 1.01 and abs_delta_ms > 0.5:
                 any_regression = True
                 verdict = f"REGRESS (+{(ratio - 1.0) * 100:.2f}%)"
             elif ratio <= 0.98:

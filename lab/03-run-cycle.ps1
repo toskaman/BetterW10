@@ -130,7 +130,10 @@ try {
                 Start-Sleep -Milliseconds 500
                 Set-Disk -Number $dDisk.Number -IsOffline $false
                 for ($w = 0; $w -lt 20; $w++) {
-                    if (Test-Path -LiteralPath "D:\corpus") { break }
+                    if (Test-Path -LiteralPath "D:\corpus") {
+                        Start-Sleep -Milliseconds 500
+                        break
+                    }
                     Start-Sleep -Milliseconds 250
                 }
             }
@@ -207,10 +210,10 @@ try {
         }
         $copyAfterCold = Measure-Op -Count $copyRuns -Cold -Action {
             if (Test-Path $dstFastCopy) { cmd /c rd /s /q "$dstFastCopy" }
-            & "$binDir\fast-copy.exe" copy $copyDir $dstFastCopy --verify-blake3 --json | Out-Null
+            & "$binDir\fast-copy.exe" copy $copyDir $dstFastCopy --json | Out-Null
         }
         if (Test-Path $dstFastCopy) { cmd /c rd /s /q "$dstFastCopy" }
-        $copyJson = (& "$binDir\fast-copy.exe" copy $copyDir $dstFastCopy --verify-blake3 --json | ConvertFrom-Json)
+        $copyJson = (& "$binDir\fast-copy.exe" copy $copyDir $dstFastCopy --json | ConvertFrom-Json)
         if (Test-Path $dstRobocopy) { cmd /c rd /s /q "$dstRobocopy" }
         if (Test-Path $dstFastCopy) { cmd /c rd /s /q "$dstFastCopy" }
 

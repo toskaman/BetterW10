@@ -214,7 +214,7 @@ pub fn detect_storage_profile(path: &Path) -> StorageProfile {
         StorageKind::Nvme => (logical_cpus.clamp(4, 16), 64),
         StorageKind::Ssd => (logical_cpus.clamp(4, 12), 32),
         StorageKind::Hdd => (2, 4),
-        StorageKind::Unknown => (logical_cpus.clamp(2, 3), 8),
+        StorageKind::Unknown => (2, 8),
     };
 
     StorageProfile {

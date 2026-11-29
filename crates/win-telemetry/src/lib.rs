@@ -164,22 +164,41 @@ pub struct SystemSnapshot {
     pub top_processes: Vec<ProcessEntry>,
 }
 
-pub fn query_system_processes_with_initial_capacity(
-    initial_bytes: usize,
-) -> TelemetryResult<(Vec<ProcessEntry>, u32)> {
+pub struct ProcessQueryScratch {
+    buf: Vec<u64>,
+    entries: Vec<ProcessEntry>,
+}
+
+impl Default for ProcessQueryScratch {
+    fn default() -> Self {
+        Self::with_capacity(256 * 1024)
+    }
+}
+
+impl ProcessQueryScratch {
+    pub fn with_capacity(initial_bytes: usize) -> Self {
+        let cap_u64 = initial_bytes.max(64).div_ceil(size_of::<u64>());
+        Self {
+            buf: vec![0u64; cap_u64],
+            entries: Vec::with_capacity(256),
+        }
+    }
+}
+
+pub fn query_system_processes_with_scratch(
+    scratch: &mut ProcessQueryScratch,
+) -> TelemetryResult<(&mut Vec<ProcessEntry>, u32)> {
     let nt_query = load_nt_query_system_information()?;
-    let mut cap_u64 = initial_bytes.max(64).div_ceil(size_of::<u64>());
-    let mut buf = vec![0u64; cap_u64];
     let mut retries: u32 = 0;
     let mut return_len: u32 = 0;
 
     loop {
-        let byte_len = std::mem::size_of_val(buf.as_slice()) as u32;
-        // SAFETY: `buf` est aligné sur 8 octets et `byte_len` correspond exactement à sa taille en octets.
+        let byte_len = std::mem::size_of_val(scratch.buf.as_slice()) as u32;
+        // SAFETY: `scratch.buf` est aligné sur 8 octets et `byte_len` correspond exactement à sa taille en octets.
         let status = unsafe {
             nt_query(
                 SYSTEM_PROCESS_INFORMATION_CLASS,
-                buf.as_mut_ptr().cast::<c_void>(),
+                scratch.buf.as_mut_ptr().cast::<c_void>(),
                 byte_len,
                 &mut return_len,
             )
@@ -192,9 +211,10 @@ pub fn query_system_processes_with_initial_capacity(
                     status: status as u32,
                 });
             }
-            let needed = (return_len as usize).max(std::mem::size_of_val(buf.as_slice()) * 2);
-            cap_u64 = (needed + 65_536).div_ceil(size_of::<u64>());
-            buf.resize(cap_u64, 0);
+            let needed =
+                (return_len as usize).max(std::mem::size_of_val(scratch.buf.as_slice()) * 2);
+            let cap_u64 = (needed + 65_536).div_ceil(size_of::<u64>());
+            scratch.buf.resize(cap_u64, 0);
             continue;
         }
 
@@ -206,16 +226,16 @@ pub fn query_system_processes_with_initial_capacity(
         break;
     }
 
-    let buf_bytes = std::mem::size_of_val(buf.as_slice());
+    let buf_bytes = std::mem::size_of_val(scratch.buf.as_slice());
     let valid_bytes = if return_len > 0 {
         (return_len as usize).min(buf_bytes)
     } else {
         buf_bytes
     };
 
-    let base_ptr = buf.as_ptr().cast::<u8>();
+    let base_ptr = scratch.buf.as_ptr().cast::<u8>();
     let mut offset = 0usize;
-    let mut entries = Vec::with_capacity(256);
+    scratch.entries.clear();
 
     while offset + size_of::<SystemProcessInformationAbi>() <= valid_bytes {
         // SAFETY: `offset` est aligné (garanti par le noyau) et reste dans les bornes de `valid_bytes`.
@@ -223,7 +243,7 @@ pub fn query_system_processes_with_initial_capacity(
 
         let name = if info.image_name.length > 0 && !info.image_name.buffer.is_null() {
             let char_len = usize::from(info.image_name.length / 2);
-            // SAFETY: `image_name.buffer` pointe à l'intérieur de `buf` sur `char_len` unités UTF-16.
+            // SAFETY: `image_name.buffer` pointe à l'intérieur de `scratch.buf` sur `char_len` unités UTF-16.
             let slice = unsafe { std::slice::from_raw_parts(info.image_name.buffer, char_len) };
             String::from_utf16_lossy(slice)
         } else if info.unique_process_id == 0 {
@@ -238,7 +258,7 @@ pub fn query_system_processes_with_initial_capacity(
             info.working_set_size as u64
         };
 
-        entries.push(ProcessEntry {
+        scratch.entries.push(ProcessEntry {
             pid: info.unique_process_id as u32,
             parent_pid: info.inherited_from_unique_process_id as u32,
             name,
@@ -264,7 +284,15 @@ pub fn query_system_processes_with_initial_capacity(
         offset = next;
     }
 
-    Ok((entries, retries))
+    Ok((&mut scratch.entries, retries))
+}
+
+pub fn query_system_processes_with_initial_capacity(
+    initial_bytes: usize,
+) -> TelemetryResult<(Vec<ProcessEntry>, u32)> {
+    let mut scratch = ProcessQueryScratch::with_capacity(initial_bytes);
+    let (entries, retries) = query_system_processes_with_scratch(&mut scratch)?;
+    Ok((std::mem::take(entries), retries))
 }
 
 pub fn query_system_processes() -> TelemetryResult<(Vec<ProcessEntry>, u32)> {
@@ -529,12 +557,13 @@ pub fn ctrl_stop_requested() -> bool {
     GLOBAL_CTRL_STOP.load(Ordering::Acquire)
 }
 
-pub fn capture_snapshot(
+pub fn capture_snapshot_with_scratch(
     pdh: Option<&mut OwnedPdhQuery>,
     top_n: usize,
+    scratch: &mut ProcessQueryScratch,
 ) -> TelemetryResult<SystemSnapshot> {
     let t0 = Instant::now();
-    let (mut procs, retries) = query_system_processes()?;
+    let (procs, retries) = query_system_processes_with_scratch(scratch)?;
     let pdh_sample = match pdh {
         Some(q) => q.sample().ok(),
         None => None,
@@ -546,7 +575,7 @@ pub fn capture_snapshot(
     let mut total_ws = 0u64;
     let mut total_private_ws = 0u64;
 
-    for p in &procs {
+    for p in procs.iter() {
         total_threads = total_threads.saturating_add(u64::from(p.threads));
         total_handles = total_handles.saturating_add(u64::from(p.handles));
         total_ws = total_ws.saturating_add(p.working_set_bytes);
@@ -554,8 +583,13 @@ pub fn capture_snapshot(
     }
 
     let process_count = procs.len();
-    procs.sort_unstable_by_key(|a| std::cmp::Reverse(a.private_working_set_bytes));
-    procs.truncate(top_n);
+    let top_processes = if top_n == 0 {
+        Vec::new()
+    } else {
+        procs.sort_unstable_by_key(|a| std::cmp::Reverse(a.private_working_set_bytes));
+        procs.truncate(top_n);
+        procs.clone()
+    };
 
     let now_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -571,8 +605,16 @@ pub fn capture_snapshot(
         total_working_set_bytes: total_ws,
         total_private_working_set_bytes: total_private_ws,
         pdh: pdh_sample,
-        top_processes: procs,
+        top_processes,
     })
+}
+
+pub fn capture_snapshot(
+    pdh: Option<&mut OwnedPdhQuery>,
+    top_n: usize,
+) -> TelemetryResult<SystemSnapshot> {
+    let mut scratch = ProcessQueryScratch::default();
+    capture_snapshot_with_scratch(pdh, top_n, &mut scratch)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -600,6 +642,7 @@ pub fn run_telemetry_bench(
     let total_samples = ((seconds.max(1) as f64) * clamped_hz).round().max(1.0) as usize;
 
     let mut pdh = OwnedPdhQuery::open().ok();
+    let mut scratch = ProcessQueryScratch::default();
     let mut latencies_ms = Vec::with_capacity(total_samples);
     let mut cpu_sum = 0.0f64;
     let mut cpu_samples = 0usize;
@@ -614,7 +657,7 @@ pub fn run_telemetry_bench(
             break;
         }
         let tick = Instant::now();
-        let snap = capture_snapshot(pdh.as_mut(), 15)?;
+        let snap = capture_snapshot_with_scratch(pdh.as_mut(), 15, &mut scratch)?;
         let elapsed_ms = tick.elapsed().as_secs_f64() * 1000.0;
         latencies_ms.push(elapsed_ms);
 

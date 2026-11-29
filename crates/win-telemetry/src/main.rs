@@ -6,8 +6,9 @@ use clap::{Parser, Subcommand};
 use mimalloc::MiMalloc;
 use win_safe::collect_self_metrics;
 use win_telemetry::{
-    capture_snapshot, ctrl_stop_requested, install_ctrl_handler, run_telemetry_bench,
-    sanitize_ifeo_args, EtwTelemetrySession, OwnedPdhQuery, TelemetryResult, ETW_SESSION_NAME,
+    capture_snapshot, capture_snapshot_with_scratch, ctrl_stop_requested, install_ctrl_handler,
+    run_telemetry_bench, sanitize_ifeo_args, EtwTelemetrySession, OwnedPdhQuery,
+    ProcessQueryScratch, TelemetryResult, ETW_SESSION_NAME,
 };
 
 #[global_allocator]
@@ -41,6 +42,8 @@ enum Commands {
         duration_secs: Option<u64>,
         #[arg(long)]
         json: bool,
+        #[arg(long)]
+        quiet: bool,
     },
     Bench {
         #[arg(long, default_value_t = 10)]
@@ -69,7 +72,8 @@ fn main() {
             etw,
             duration_secs,
             json,
-        } => cmd_watch(interval_ms, etw, duration_secs, json),
+            quiet,
+        } => cmd_watch(interval_ms, etw, duration_secs, json, quiet),
         Commands::Bench { seconds, hz, json } => cmd_bench(seconds, hz, json),
     };
 
@@ -129,12 +133,16 @@ fn cmd_watch(
     enable_etw: bool,
     duration_secs: Option<u64>,
     json: bool,
+    quiet: bool,
 ) -> TelemetryResult<()> {
     let mut pdh = OwnedPdhQuery::open().ok();
+    let mut scratch = ProcessQueryScratch::default();
+    // Préchauffe PDH & buffer une fois avant d'entrer dans la boucle stable.
+    let _ = capture_snapshot_with_scratch(pdh.as_mut(), 0, &mut scratch);
     let etw_guard = if enable_etw {
         match EtwTelemetrySession::start(ETW_SESSION_NAME) {
             Ok(session) => {
-                if !json {
+                if !json && !quiet {
                     eprintln!(
                         "[win-telemetry] ETW session '{}' active (kernel-process provider={})",
                         session.session_name(),
@@ -161,10 +169,12 @@ fn cmd_watch(
                 break;
             }
         }
-        let snap = capture_snapshot(pdh.as_mut(), 10)?;
+        let snap = capture_snapshot_with_scratch(pdh.as_mut(), 10, &mut scratch)?;
         let self_m = collect_self_metrics()?;
 
-        if json {
+        if quiet {
+            // Soak / daemon mode: avoid allocating stdout strings on every tick.
+        } else if json {
             let line = serde_json::json!({
                 "timestamp_unix_ms": snap.timestamp_unix_ms,
                 "query_elapsed_us": snap.query_elapsed_us,
