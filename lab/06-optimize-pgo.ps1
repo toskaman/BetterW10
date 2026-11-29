@@ -96,12 +96,21 @@ try {
     if ($CaptureWpr -and (Get-Command wpr.exe -ErrorAction SilentlyContinue)) {
         $etlOut = Join-Path $PgoDir "win_turbo_profile.etl"
         Write-Host "[WPR] Capturing brief CPU+DiskIO trace -> $etlOut" -ForegroundColor Cyan
-        & wpr.exe -start GeneralProfile -filemode 2>$null | Out-Null
+        $prevEap = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
         try {
-            & "$TargetDir\release-pgo\win-telemetry.exe" bench --seconds 2 --hz 5 --json | Out-Null
-            & wpr.exe -stop $etlOut 2>$null | Out-Null
-        } catch {
-            & wpr.exe -cancel 2>$null | Out-Null
+            $wprStart = & wpr.exe -start GeneralProfile -filemode 2>&1
+            if ($LASTEXITCODE -eq 0) {
+                & "$TargetDir\release-pgo\win-telemetry.exe" bench --seconds 2 --hz 5 --json | Out-Null
+                & wpr.exe -stop $etlOut 2>&1 | Out-Null
+                Write-Host "[WPR] Trace saved: $etlOut" -ForegroundColor Green
+            } else {
+                Write-Host "[WPR] Trace skipped: $($wprStart -join ' ')" -ForegroundColor Yellow
+                & wpr.exe -cancel 2>&1 | Out-Null
+            }
+        } finally {
+            $ErrorActionPreference = $prevEap
+            $global:LASTEXITCODE = 0
         }
     }
 
