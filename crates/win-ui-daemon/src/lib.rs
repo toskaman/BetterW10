@@ -12,21 +12,27 @@ use win_safe::{collect_self_metrics, to_wide_null, OwnedHandle, ProcessSelfMetri
 use windows::core::{Interface, PCWSTR};
 use windows::Win32::Foundation::{
     BOOL, ERROR_BROKEN_PIPE, ERROR_NO_DATA, GENERIC_READ, GENERIC_WRITE, HANDLE, HGLOBAL,
-    HINSTANCE, HMODULE, HWND, LPARAM, LRESULT, WIN32_ERROR, WPARAM,
+    HINSTANCE, HMODULE, HWND, LPARAM, LRESULT, RECT, WIN32_ERROR, WPARAM,
 };
-use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_RECT_F, D2D_SIZE_U};
+use windows::Win32::Graphics::Direct2D::Common::{
+    D2D1_ALPHA_MODE_IGNORE, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_RECT_F, D2D_SIZE_U,
+};
 use windows::Win32::Graphics::Direct2D::{
-    D2D1CreateFactory, ID2D1Brush, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1SolidColorBrush,
+    D2D1CreateFactory, ID2D1Brush, ID2D1Factory, ID2D1RenderTarget, ID2D1SolidColorBrush,
     D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_FACTORY_TYPE_SINGLE_THREADED,
     D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_PRESENT_OPTIONS_IMMEDIATELY,
-    D2D1_RENDER_TARGET_PROPERTIES,
+    D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_SOFTWARE,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
     DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_NORMAL,
     DWRITE_MEASURING_MODE_NATURAL,
 };
-use windows::Win32::Graphics::Gdi::ValidateRect;
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+use windows::Win32::Graphics::Gdi::{
+    CreateBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, SelectObject, ValidateRect, HBITMAP,
+    HDC, HGDIOBJ,
+};
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, ReadFile, WriteFile, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_READ,
     FILE_SHARE_WRITE, OPEN_EXISTING,
@@ -320,10 +326,61 @@ unsafe extern "system" fn win_event_proc(
     }
 }
 
+struct OffscreenDcTarget {
+    hdc: HDC,
+    bitmap: HBITMAP,
+    prev_obj: HGDIOBJ,
+}
+
+impl OffscreenDcTarget {
+    fn create(width: u32, height: u32) -> UiResult<Self> {
+        // SAFETY: `CreateCompatibleDC(HDC::default())` alloue un DC mémoire indépendant.
+        let hdc = unsafe { CreateCompatibleDC(HDC::default()) };
+        if hdc.is_invalid() {
+            return Err(WinError::last_os("CreateCompatibleDC").into());
+        }
+        // SAFETY: `CreateBitmap` 32bpp crée un bitmap BGRA compatible `CreateDCRenderTarget` même en Session 0.
+        let bitmap = unsafe { CreateBitmap(width as i32, height as i32, 1, 32, None) };
+        if bitmap.is_invalid() {
+            let err = WinError::last_os("CreateBitmap");
+            // SAFETY: Libère `hdc` en cas d'échec de création bitmap.
+            unsafe {
+                let _ = DeleteDC(hdc);
+            }
+            return Err(err.into());
+        }
+        // SAFETY: `hdc` et `bitmap` sont valides; `prev_obj` est restauré dans `Drop`.
+        let prev_obj = unsafe { SelectObject(hdc, HGDIOBJ(bitmap.0)) };
+        Ok(Self {
+            hdc,
+            bitmap,
+            prev_obj,
+        })
+    }
+}
+
+impl Drop for OffscreenDcTarget {
+    fn drop(&mut self) {
+        // SAFETY: Restaure l'objet GDI précédent et libère le bitmap et le DC dans l'ordre inverse.
+        unsafe {
+            if !self.prev_obj.is_invalid() {
+                let _ = SelectObject(self.hdc, self.prev_obj);
+            }
+            if !self.bitmap.is_invalid() {
+                let _ = DeleteObject(HGDIOBJ(self.bitmap.0));
+            }
+            if !self.hdc.is_invalid() {
+                let _ = DeleteDC(self.hdc);
+            }
+        }
+    }
+}
+
 pub struct D2dRenderer {
     _d2d_factory: ID2D1Factory,
     _dwrite_factory: IDWriteFactory,
-    render_target: ID2D1HwndRenderTarget,
+    render_target: ID2D1RenderTarget,
+    _offscreen_dc: Option<OffscreenDcTarget>,
     text_format: IDWriteTextFormat,
     panel_brush: ID2D1SolidColorBrush,
     accent_brush: ID2D1SolidColorBrush,
@@ -356,9 +413,54 @@ impl D2dRenderer {
             presentOptions: D2D1_PRESENT_OPTIONS_IMMEDIATELY,
         };
 
-        // SAFETY: `hwnd` est valide et les descripteurs Direct2D sont initialisés.
-        let render_target = unsafe { d2d_factory.CreateHwndRenderTarget(&rt_props, &hwnd_props) }
-            .map_err(|e| WinError::from_windows("CreateHwndRenderTarget", e))?;
+        let mut offscreen_dc = None;
+        // SAFETY: `hwnd` est valide; fallback vers logiciel puis DCRenderTarget en Session 0 / sans swapchain DXGI.
+        let render_target: ID2D1RenderTarget = match unsafe {
+            d2d_factory.CreateHwndRenderTarget(&rt_props, &hwnd_props)
+        } {
+            Ok(hwnd_rt) => hwnd_rt
+                .cast()
+                .map_err(|e| WinError::from_windows("ID2D1HwndRenderTarget::cast", e))?,
+            Err(_) => {
+                let sw_props = D2D1_RENDER_TARGET_PROPERTIES {
+                    r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+                    ..Default::default()
+                };
+                // SAFETY: Fallback Direct2D logiciel sur `hwnd` valide.
+                match unsafe { d2d_factory.CreateHwndRenderTarget(&sw_props, &hwnd_props) } {
+                    Ok(hwnd_rt) => hwnd_rt
+                        .cast()
+                        .map_err(|e| WinError::from_windows("ID2D1HwndRenderTarget::cast", e))?,
+                    Err(_) => {
+                        let dc_props = D2D1_RENDER_TARGET_PROPERTIES {
+                            r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+                            pixelFormat: D2D1_PIXEL_FORMAT {
+                                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                                alphaMode: D2D1_ALPHA_MODE_IGNORE,
+                            },
+                            ..Default::default()
+                        };
+                        let dc_target = OffscreenDcTarget::create(width, height)?;
+                        // SAFETY: `dc_props` spécifie `DXGI_FORMAT_B8G8R8A8_UNORM` compatible avec le bitmap 32bpp.
+                        let dc_rt = unsafe { d2d_factory.CreateDCRenderTarget(&dc_props) }
+                            .map_err(|e| WinError::from_windows("CreateDCRenderTarget", e))?;
+                        let bind_rect = RECT {
+                            left: 0,
+                            top: 0,
+                            right: width as i32,
+                            bottom: height as i32,
+                        };
+                        // SAFETY: `dc_target.hdc` et `bind_rect` sont valides et restent vivants tant que `dc_rt` vit.
+                        unsafe { dc_rt.BindDC(dc_target.hdc, &bind_rect) }
+                            .map_err(|e| WinError::from_windows("ID2D1DCRenderTarget::BindDC", e))?;
+                        offscreen_dc = Some(dc_target);
+                        dc_rt
+                            .cast()
+                            .map_err(|e| WinError::from_windows("ID2D1DCRenderTarget::cast", e))?
+                    }
+                }
+            }
+        };
 
         let font_wide = to_wide_null("Segoe UI");
         let locale_wide = to_wide_null("en-US");
@@ -412,6 +514,7 @@ impl D2dRenderer {
             _d2d_factory: d2d_factory,
             _dwrite_factory: dwrite_factory,
             render_target,
+            _offscreen_dc: offscreen_dc,
             text_format,
             panel_brush,
             accent_brush,

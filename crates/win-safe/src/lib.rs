@@ -698,7 +698,7 @@ pub fn collect_self_metrics() -> WinResult<ProcessSelfMetrics> {
     }
     .is_ok();
 
-    if ex2_ok {
+    if ex2_ok && pmc2.private_working_set_size > 0 {
         return Ok(ProcessSelfMetrics {
             handle_count,
             gdi_objects,
