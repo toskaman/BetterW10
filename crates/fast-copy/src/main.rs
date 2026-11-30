@@ -3,7 +3,10 @@
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
-use fast_copy::{bench_hash_path, cleanup_temp_files, copy_path, CopyConfig, CopyResult};
+use fast_copy::{
+    bench_hash_path, cleanup_temp_files, copy_path_with_options, CopyConfig, CopyOptions,
+    CopyResult,
+};
 use mimalloc::MiMalloc;
 use win_safe::collect_self_metrics;
 
@@ -35,6 +38,10 @@ enum Commands {
         #[arg(long)]
         ioring: bool,
         #[arg(long)]
+        sparse: bool,
+        #[arg(long)]
+        clone_refs: bool,
+        #[arg(long)]
         workers: Option<usize>,
         #[arg(long)]
         queue_depth: Option<usize>,
@@ -63,6 +70,8 @@ fn main() {
             sync,
             verify_sync_hash,
             ioring,
+            sparse,
+            clone_refs,
             workers,
             queue_depth,
             json,
@@ -73,6 +82,8 @@ fn main() {
             sync,
             verify_sync_hash,
             ioring,
+            sparse,
+            clone_refs,
             workers,
             queue_depth,
             json,
@@ -95,20 +106,26 @@ fn cmd_copy(
     sync: bool,
     verify_sync_hash: bool,
     use_ioring: bool,
+    sparse: bool,
+    clone_refs: bool,
     workers: Option<usize>,
     queue_depth: Option<usize>,
     json: bool,
 ) -> CopyResult<()> {
-    let cfg = CopyConfig {
-        verify_blake3,
-        workers,
-        queue_depth,
-        sync,
-        verify_sync_hash,
-        mtime_tolerance_100ns: 0,
-        use_ioring,
+    let opts = CopyOptions {
+        base: CopyConfig {
+            verify_blake3,
+            workers,
+            queue_depth,
+            sync,
+            verify_sync_hash,
+            mtime_tolerance_100ns: 0,
+            use_ioring,
+        },
+        sparse,
+        clone_refs,
     };
-    let report = copy_path(src, dst, &cfg)?;
+    let report = copy_path_with_options(src, dst, &opts)?;
     let self_metrics = collect_self_metrics()?;
 
     if json {
@@ -122,7 +139,7 @@ fn cmd_copy(
         );
     } else {
         println!(
-            "engine={} | storage={:?} | same_disk={} | workers={} | qd={} | files={} | skipped={} | bytes={} | {:.2} ms | {:.1} MiB/s | {:.0} files/s | verified={}",
+            "engine={} | storage={:?} | same_disk={} | workers={} | qd={} | files={} | skipped={} | bytes={} | sparse_files={} | sparse_holes_skipped={} | refs_cloned={} | {:.2} ms | {:.1} MiB/s | {:.0} files/s | verified={}",
             report.engine,
             report.storage_profile.kind,
             report.same_physical_disk,
@@ -131,6 +148,9 @@ fn cmd_copy(
             report.files_copied,
             report.files_skipped,
             report.bytes_copied,
+            report.sparse_files_copied,
+            report.sparse_holes_skipped_bytes,
+            report.refs_cloned_files,
             report.elapsed_ms,
             report.throughput_mib_s,
             report.files_per_sec,

@@ -4,15 +4,16 @@
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use clap::{Parser, Subcommand};
 use win_dns::{
-    inspect_active_sockets, resolve_domain, run_self_benchmark, serve_udp_proxy, DnsCache,
-    DnsCacheConfig, ProxyConfig,
+    inspect_active_sockets, resolve_domain, resolve_domain_doh, run_self_benchmark,
+    serve_udp_proxy, BlockCheckReport, BlocklistTrie, DnsCache, DnsCacheConfig, ProxyConfig,
 };
 
 #[derive(Debug, Parser)]
@@ -65,6 +66,60 @@ enum Command {
         #[arg(long, default_value_t = 12)]
         bench_delay_ms: u64,
 
+        /// Optional hosts/domain blocklist file for instant local NXDOMAIN responses
+        #[arg(long)]
+        blocklist: Option<PathBuf>,
+
+        /// Enable RFC 8484 DNS-over-HTTPS upstream forwarding via pooled WinHTTP
+        #[arg(long)]
+        doh: bool,
+
+        /// Comma-separated DoH upstream HTTPS URLs (used when `--doh` is set)
+        #[arg(long, value_delimiter = ',', default_values_t = vec![
+            "https://cloudflare-dns.com/dns-query".to_owned(),
+        ])]
+        doh_upstream: Vec<String>,
+
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Benchmark and verify reverse-label blocklist lookups in microseconds
+    BlockCheck {
+        /// Path to hosts or bare-domain blocklist file
+        #[arg(long)]
+        blocklist: PathBuf,
+
+        /// Domain name to test
+        #[arg(long)]
+        domain: String,
+
+        /// Number of lookup iterations to average
+        #[arg(long, default_value_t = 10_000)]
+        iters: usize,
+
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Resolve a domain over RFC 8484 DNS-over-HTTPS via pooled WinHTTP
+    DohTest {
+        /// DoH HTTPS endpoint URL
+        #[arg(long, default_value = "https://cloudflare-dns.com/dns-query")]
+        upstream: String,
+
+        /// Domain name to query
+        #[arg(long, default_value = "example.com")]
+        domain: String,
+
+        /// DNS record type (1=A, 28=AAAA, 5=CNAME, 16=TXT)
+        #[arg(long, default_value_t = 1)]
+        qtype: u16,
+
+        /// Timeout in milliseconds
+        #[arg(long, default_value_t = 3000)]
+        timeout_ms: u32,
+
         #[arg(long)]
         json: bool,
     },
@@ -111,6 +166,9 @@ fn main() -> ExitCode {
             bench,
             bench_iters,
             bench_delay_ms,
+            blocklist,
+            doh,
+            doh_upstream,
             json,
         } => {
             if bench {
@@ -148,6 +206,26 @@ fn main() -> ExitCode {
             };
             let cache = Arc::new(DnsCache::new(cache_cfg));
             let shutdown = Arc::new(AtomicBool::new(false));
+            let loaded_blocklist = match blocklist {
+                Some(path) => match BlocklistTrie::from_file(&path) {
+                    Ok(trie) => {
+                        eprintln!(
+                            "win-dns loaded {} blocklist rules from {}",
+                            trie.domain_count(),
+                            path.display()
+                        );
+                        Some(Arc::new(trie))
+                    }
+                    Err(err) => {
+                        eprintln!("win-dns blocklist load error: {err}");
+                        return ExitCode::FAILURE;
+                    }
+                },
+                None => None,
+            };
+
+            let doh_upstreams = if doh { doh_upstream } else { Vec::new() };
+
             let cfg = ProxyConfig {
                 bind_addr: bind,
                 upstreams,
@@ -155,9 +233,11 @@ fn main() -> ExitCode {
                 upstream_timeout: Duration::from_secs(2),
                 cache_cfg,
                 max_requests,
+                blocklist: loaded_blocklist,
+                doh_upstreams,
             };
 
-            eprintln!("win-dns listening on {bind} (race={race})");
+            eprintln!("win-dns listening on {bind} (race={race}, doh={doh})");
             match serve_udp_proxy(cfg, Arc::clone(&cache), shutdown) {
                 Ok(handled) => {
                     let stats = cache.stats();
@@ -184,6 +264,80 @@ fn main() -> ExitCode {
                 }
             }
         }
+        Command::BlockCheck {
+            blocklist,
+            domain,
+            iters,
+            json,
+        } => match BlocklistTrie::from_file(&blocklist) {
+            Ok(trie) => {
+                let rounds = iters.max(1);
+                let t0 = Instant::now();
+                let mut blocked = false;
+                for _ in 0..rounds {
+                    blocked = std::hint::black_box(trie.contains_host(&domain));
+                }
+                let total_us = t0.elapsed().as_secs_f64() * 1_000_000.0;
+                let avg_lookup_us = total_us / (rounds as f64);
+                let report = BlockCheckReport {
+                    domain,
+                    blocked,
+                    loaded_domains: trie.domain_count(),
+                    iterations: rounds,
+                    avg_lookup_us,
+                    total_us,
+                };
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&report).unwrap_or_default()
+                    );
+                } else {
+                    println!(
+                        "domain={} blocked={} rules={} avg_lookup={:.3}us ({} iters)",
+                        report.domain,
+                        report.blocked,
+                        report.loaded_domains,
+                        report.avg_lookup_us,
+                        report.iterations,
+                    );
+                }
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("win-dns block-check error: {err}");
+                ExitCode::FAILURE
+            }
+        },
+        Command::DohTest {
+            upstream,
+            domain,
+            qtype,
+            timeout_ms,
+            json,
+        } => match resolve_domain_doh(&domain, qtype, &upstream, timeout_ms) {
+            Ok(res) => {
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&res).unwrap_or_default());
+                } else {
+                    println!(
+                        "DoH {} via {} rcode={} elapsed={:.2}ms",
+                        res.domain, res.server, res.rcode, res.elapsed_ms
+                    );
+                    for ans in &res.answers {
+                        println!(
+                            "  {} type={} ttl={}s -> {}",
+                            ans.name, ans.rtype, ans.ttl, ans.data
+                        );
+                    }
+                }
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("win-dns doh-test error: {err}");
+                ExitCode::FAILURE
+            }
+        },
         Command::Resolve {
             domain,
             server,

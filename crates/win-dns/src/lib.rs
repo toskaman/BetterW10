@@ -1,5 +1,8 @@
 #![cfg(windows)]
 
+pub mod blocklist;
+pub mod doh;
+
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::mem::size_of;
@@ -50,9 +53,18 @@ pub enum DnsError {
 
     #[error("Windows IpHelper API '{func}' failed with error code {code}")]
     IpHelper { func: &'static str, code: u32 },
+
+    #[error("DoH error: {0}")]
+    Doh(String),
 }
 
 pub type DnsResult<T> = Result<T, DnsError>;
+
+pub use blocklist::{build_blocked_nxdomain_reply, BlockCheckReport, BlocklistTrie};
+pub use doh::{
+    parse_doh_url, prepare_doh_wire_query, race_doh_query, resolve_domain_doh, DohClient,
+    DohEndpoint,
+};
 
 // ============================================================================
 // RFC 1035 Zero-Panic DNS Wire Parser & Rewriter
@@ -750,6 +762,23 @@ pub struct ProxyConfig {
     pub upstream_timeout: Duration,
     pub cache_cfg: DnsCacheConfig,
     pub max_requests: Option<u64>,
+    pub blocklist: Option<Arc<BlocklistTrie>>,
+    pub doh_upstreams: Vec<String>,
+}
+
+impl Default for ProxyConfig {
+    fn default() -> Self {
+        Self {
+            bind_addr: SocketAddr::from(([127, 0, 0, 1], 5353)),
+            upstreams: Vec::new(),
+            race: false,
+            upstream_timeout: Duration::from_secs(2),
+            cache_cfg: DnsCacheConfig::default(),
+            max_requests: None,
+            blocklist: None,
+            doh_upstreams: Vec::new(),
+        }
+    }
 }
 
 pub struct DnsProxyHandle {
@@ -775,7 +804,7 @@ pub fn serve_udp_proxy(
     cache: Arc<DnsCache>,
     shutdown: Arc<AtomicBool>,
 ) -> DnsResult<u64> {
-    if cfg.upstreams.is_empty() {
+    if cfg.upstreams.is_empty() && cfg.doh_upstreams.is_empty() {
         return Err(DnsError::NoUpstreams);
     }
     let socket = UdpSocket::bind(cfg.bind_addr)?;
@@ -784,7 +813,7 @@ pub fn serve_udp_proxy(
 
 /// Starts the UDP proxy on a background thread and returns its bound address + shutdown handle.
 pub fn start_udp_proxy_background(cfg: ProxyConfig) -> DnsResult<DnsProxyHandle> {
-    if cfg.upstreams.is_empty() {
+    if cfg.upstreams.is_empty() && cfg.doh_upstreams.is_empty() {
         return Err(DnsError::NoUpstreams);
     }
     let socket = UdpSocket::bind(cfg.bind_addr)?;
@@ -804,6 +833,26 @@ pub fn start_udp_proxy_background(cfg: ProxyConfig) -> DnsResult<DnsProxyHandle>
     })
 }
 
+fn forward_upstream_or_doh(
+    query: &[u8],
+    upstreams: &[SocketAddr],
+    doh_endpoints: &[DohEndpoint],
+    doh_client: Option<&Arc<DohClient>>,
+    race: bool,
+    timeout: Duration,
+) -> DnsResult<Vec<u8>> {
+    if let (Some(client), false) = (doh_client, doh_endpoints.is_empty()) {
+        let timeout_ms = u32::try_from(timeout.as_millis().clamp(100, 60_000)).unwrap_or(2_000);
+        if let Ok(resp) = client.race_query(doh_endpoints, query, timeout_ms) {
+            return Ok(resp);
+        }
+        if upstreams.is_empty() {
+            return Err(DnsError::UpstreamFailed);
+        }
+    }
+    forward_query(query, upstreams, race, timeout)
+}
+
 fn serve_on_bound_socket(
     socket: UdpSocket,
     cfg: ProxyConfig,
@@ -813,6 +862,21 @@ fn serve_on_bound_socket(
     socket.set_read_timeout(Some(Duration::from_millis(50)))?;
     let mut buf = [0u8; DNS_MAX_UDP_PACKET];
     let upstreams = Arc::new(cfg.upstreams);
+    let blocklist = cfg.blocklist;
+
+    let mut parsed_doh = Vec::with_capacity(cfg.doh_upstreams.len());
+    for url in &cfg.doh_upstreams {
+        parsed_doh.push(parse_doh_url(url)?);
+    }
+    let doh_endpoints = Arc::new(parsed_doh);
+    let doh_client = if doh_endpoints.is_empty() {
+        None
+    } else {
+        let timeout_ms =
+            u32::try_from(cfg.upstream_timeout.as_millis().clamp(100, 60_000)).unwrap_or(2_000);
+        Some(Arc::new(DohClient::new(timeout_ms)?))
+    };
+
     let mut handled: u64 = 0;
 
     while !shutdown.load(Ordering::Acquire) {
@@ -841,6 +905,15 @@ fn serve_on_bound_socket(
         };
         handled += 1;
 
+        if let Some(ref bl) = blocklist {
+            if bl.contains_host(&question.qname) {
+                if let Some(reply) = build_blocked_nxdomain_reply(req_bytes) {
+                    let _ = socket.send_to(&reply, peer);
+                }
+                continue;
+            }
+        }
+
         let key = question.cache_key();
         match cache.lookup(&key, question.id) {
             CacheLookup::Hit {
@@ -856,12 +929,21 @@ fn serve_on_bound_socket(
                 if should_prefetch {
                     let q_owned = req_bytes.to_vec();
                     let ups = Arc::clone(&upstreams);
+                    let doh_eps = Arc::clone(&doh_endpoints);
+                    let doh_ref = doh_client.clone();
                     let cache_ref = Arc::clone(&cache);
                     let key_owned = key;
                     let race = cfg.race;
                     let timeout = cfg.upstream_timeout;
                     std::thread::spawn(move || {
-                        if let Ok(fresh) = forward_query(&q_owned, &ups, race, timeout) {
+                        if let Ok(fresh) = forward_upstream_or_doh(
+                            &q_owned,
+                            &ups,
+                            &doh_eps,
+                            doh_ref.as_ref(),
+                            race,
+                            timeout,
+                        ) {
                             cache_ref.insert(key_owned, fresh);
                         } else {
                             cache_ref.clear_prefetch_flag(&key_owned);
@@ -870,9 +952,14 @@ fn serve_on_bound_socket(
                 }
             }
             CacheLookup::Miss => {
-                if let Ok(resp) =
-                    forward_query(req_bytes, &upstreams, cfg.race, cfg.upstream_timeout)
-                {
+                if let Ok(resp) = forward_upstream_or_doh(
+                    req_bytes,
+                    &upstreams,
+                    &doh_endpoints,
+                    doh_client.as_ref(),
+                    cfg.race,
+                    cfg.upstream_timeout,
+                ) {
                     let _ = socket.send_to(&resp, peer);
                     // Only cache NOERROR (0) or NXDOMAIN (3) responses.
                     let rcode = read_u16_be(&resp, 2).unwrap_or(2) & 0x000F;
@@ -948,6 +1035,8 @@ pub fn run_self_benchmark(iterations: usize, mock_delay_ms: u64) -> DnsResult<Be
         upstream_timeout: Duration::from_secs(2),
         cache_cfg: DnsCacheConfig::default(),
         max_requests: None,
+        blocklist: None,
+        doh_upstreams: Vec::new(),
     })?;
 
     let client = UdpSocket::bind("127.0.0.1:0")?;
@@ -1589,6 +1678,8 @@ mod tests {
             upstream_timeout: Duration::from_secs(2),
             cache_cfg: DnsCacheConfig::default(),
             max_requests: None,
+            blocklist: None,
+            doh_upstreams: Vec::new(),
         })
         .expect("start proxy");
 

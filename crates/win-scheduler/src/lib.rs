@@ -24,7 +24,11 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use win_safe::{to_wide_null, OwnedHandle, WinError};
+use win_safe::{
+    get_process_io_priority, get_process_page_priority, is_process_protected_ppl,
+    set_process_io_priority, set_process_page_priority, to_wide_null, IoPriorityHint,
+    MemoryPriority, OwnedHandle, WinError,
+};
 use windows::core::{PCSTR, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{BOOL, HANDLE, HMODULE, HWND, LPARAM, WPARAM};
 use windows::Win32::System::Console::{
@@ -842,12 +846,16 @@ struct ManagedProcess {
     handle: OwnedHandle,
     exe_name: String,
     original_priority: Option<PROCESS_CREATION_FLAGS>,
+    original_io_priority: Option<IoPriorityHint>,
+    original_page_priority: Option<MemoryPriority>,
     current_mode: PowerThrottleMode,
     priority_modified: bool,
+    io_priority_modified: bool,
+    page_priority_modified: bool,
 }
 
-/// Tracks every process whose power throttling or priority class was altered so that
-/// ALL modified processes are restored cleanly on `Drop` or daemon shutdown.
+/// Tracks every process whose power throttling, priority class, I/O priority, or page priority
+/// was altered so that ALL modified processes are restored cleanly on `Drop` or daemon shutdown.
 #[derive(Debug)]
 pub struct EcoQosController {
     policy: SafelistPolicy,
@@ -878,25 +886,39 @@ impl EcoQosController {
         &self.policy
     }
 
-    /// Unthrottles (`HighQos`) and boosts priority of a foreground PID if allowed by safelist.
-    /// Returns `Ok(false)` if the PID is protected/safelisted (skipped cleanly).
+    /// Unthrottles (`HighQos`), restores `IoPriorityHint::Normal` + `MemoryPriority::Normal`,
+    /// and boosts priority of a foreground PID if allowed by safelist and not PPL-protected.
+    /// Returns `Ok(false)` if the PID is protected/safelisted/PPL (skipped cleanly).
     pub fn apply_foreground_boost(
         &mut self,
         pid: u32,
         priority: PriorityLevel,
     ) -> SchedulerResult<bool> {
-        self.apply_process_state(pid, PowerThrottleMode::HighQos, Some(priority))
+        self.apply_process_state(
+            pid,
+            PowerThrottleMode::HighQos,
+            Some(priority),
+            Some(IoPriorityHint::Normal),
+            Some(MemoryPriority::Normal),
+        )
     }
 
-    /// Throttles (`EcoQos`) and optionally lowers priority (`BELOW_NORMAL_PRIORITY_CLASS`) of a background PID.
-    /// Returns `Ok(false)` if the PID is protected/safelisted (skipped cleanly).
+    /// Throttles (`EcoQos`), demotes I/O + Page priorities to `VeryLow`, and optionally lowers
+    /// CPU priority (`BELOW_NORMAL_PRIORITY_CLASS`) of a background PID.
+    /// Returns `Ok(false)` if the PID is protected/safelisted/PPL (skipped cleanly).
     pub fn apply_background_throttle(
         &mut self,
         pid: u32,
         demote_priority: bool,
     ) -> SchedulerResult<bool> {
         let target_prio = demote_priority.then_some(PriorityLevel::BelowNormal);
-        self.apply_process_state(pid, PowerThrottleMode::EcoQos, target_prio)
+        self.apply_process_state(
+            pid,
+            PowerThrottleMode::EcoQos,
+            target_prio,
+            Some(IoPriorityHint::VeryLow),
+            Some(MemoryPriority::VeryLow),
+        )
     }
 
     fn apply_process_state(
@@ -904,6 +926,8 @@ impl EcoQosController {
         pid: u32,
         mode: PowerThrottleMode,
         target_priority: Option<PriorityLevel>,
+        target_io_priority: Option<IoPriorityHint>,
+        target_page_priority: Option<MemoryPriority>,
     ) -> SchedulerResult<bool> {
         if self.policy.is_system_pid(pid) {
             return Ok(false);
@@ -918,6 +942,18 @@ impl EcoQosController {
                 // SAFETY: `entry.handle` was opened with `PROCESS_SET_INFORMATION`.
                 unsafe { SetPriorityClass(entry.handle.raw(), prio.to_win32()) }?;
                 entry.priority_modified = true;
+            }
+            if let Some(io_hint) = target_io_priority {
+                // Tolerate `AccessDenied` cleanly on restricted targets.
+                if set_process_io_priority(entry.handle.raw(), io_hint).is_ok() {
+                    entry.io_priority_modified = true;
+                }
+            }
+            if let Some(page_prio) = target_page_priority {
+                // Tolerate `AccessDenied` cleanly on restricted targets.
+                if set_process_page_priority(entry.handle.raw(), page_prio).is_ok() {
+                    entry.page_priority_modified = true;
+                }
             }
             return Ok(true);
         }
@@ -945,11 +981,20 @@ impl EcoQosController {
         };
         let handle = OwnedHandle::from_raw_checked(raw, "OpenProcess(EcoQosController)")?;
 
+        // Mandatory PPL check: skip cleanly if protected or unverifiable.
+        match is_process_protected_ppl(handle.raw()) {
+            Ok(false) => {}
+            Ok(true) | Err(_) => return Ok(false),
+        }
+
         // SAFETY: `handle` has `PROCESS_QUERY_LIMITED_INFORMATION`.
         let orig_raw = unsafe { GetPriorityClass(handle.raw()) };
         let original_priority = (orig_raw != 0).then_some(PROCESS_CREATION_FLAGS(orig_raw));
+        let original_io_priority = get_process_io_priority(handle.raw()).ok();
+        let original_page_priority = get_process_page_priority(handle.raw()).ok();
 
         apply_power_throttling(handle.raw(), mode)?;
+
         let mut priority_modified = false;
         if let Some(prio) = target_priority {
             if original_priority != Some(prio.to_win32()) {
@@ -960,14 +1005,36 @@ impl EcoQosController {
             }
         }
 
+        let mut io_priority_modified = false;
+        if let Some(io_hint) = target_io_priority {
+            if original_io_priority != Some(io_hint)
+                && set_process_io_priority(handle.raw(), io_hint).is_ok()
+            {
+                io_priority_modified = true;
+            }
+        }
+
+        let mut page_priority_modified = false;
+        if let Some(page_prio) = target_page_priority {
+            if original_page_priority != Some(page_prio)
+                && set_process_page_priority(handle.raw(), page_prio).is_ok()
+            {
+                page_priority_modified = true;
+            }
+        }
+
         self.managed.insert(
             pid,
             ManagedProcess {
                 handle,
                 exe_name,
                 original_priority,
+                original_io_priority,
+                original_page_priority,
                 current_mode: mode,
                 priority_modified,
+                io_priority_modified,
+                page_priority_modified,
             },
         );
         Ok(true)
@@ -1001,6 +1068,16 @@ fn restore_managed_entry(entry: &ManagedProcess) {
         if let Some(orig) = entry.original_priority {
             // SAFETY: `entry.handle` has `PROCESS_SET_INFORMATION`; ignore errors if target already exited.
             let _ = unsafe { SetPriorityClass(entry.handle.raw(), orig) };
+        }
+    }
+    if entry.io_priority_modified {
+        if let Some(orig_io) = entry.original_io_priority {
+            let _ = set_process_io_priority(entry.handle.raw(), orig_io);
+        }
+    }
+    if entry.page_priority_modified {
+        if let Some(orig_page) = entry.original_page_priority {
+            let _ = set_process_page_priority(entry.handle.raw(), orig_page);
         }
     }
 }
@@ -1627,5 +1704,87 @@ mod tests {
         assert!(report.high_res.samples > 0);
         assert!(report.timer_during.current_100ns <= TIMER_RES_HALF_MS_100NS);
         assert!(report.restored_cleanly);
+    }
+
+    #[test]
+    fn eco_qos_controller_demotes_and_restores_child_io_and_page_priority() {
+        use std::process::Command;
+
+        struct ChildGuard(std::process::Child);
+        impl Drop for ChildGuard {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+
+        let child = Command::new("cmd.exe")
+            .args(["/C", "ping -n 30 127.0.0.1 >nul"])
+            .spawn()
+            .expect("spawn harmless child");
+        let child_guard = ChildGuard(child);
+        let pid = child_guard.0.id();
+        std::thread::sleep(Duration::from_millis(80));
+
+        // SAFETY: Read-only observer handle on the spawned child process.
+        let raw_obs = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }
+            .expect("open child observer");
+        let obs = OwnedHandle::from_raw_checked(raw_obs, "child_obs").expect("checked handle");
+
+        let orig_io = get_process_io_priority(obs.raw()).expect("query orig io priority");
+        let orig_page = get_process_page_priority(obs.raw()).expect("query orig page priority");
+
+        {
+            let mut ctrl = EcoQosController::default();
+
+            let throttled = ctrl
+                .apply_background_throttle(pid, true)
+                .expect("apply_background_throttle");
+            assert!(throttled, "child process should be throttled");
+            assert_eq!(
+                get_process_io_priority(obs.raw()).expect("query demoted io"),
+                IoPriorityHint::VeryLow
+            );
+            assert_eq!(
+                get_process_page_priority(obs.raw()).expect("query demoted page"),
+                MemoryPriority::VeryLow
+            );
+
+            let boosted = ctrl
+                .apply_foreground_boost(pid, PriorityLevel::Normal)
+                .expect("apply_foreground_boost");
+            assert!(boosted, "child process should be boosted");
+            assert_eq!(
+                get_process_io_priority(obs.raw()).expect("query boosted io"),
+                IoPriorityHint::Normal
+            );
+            assert_eq!(
+                get_process_page_priority(obs.raw()).expect("query boosted page"),
+                MemoryPriority::Normal
+            );
+
+            assert!(ctrl
+                .apply_background_throttle(pid, true)
+                .expect("re-throttle before drop"));
+            assert_eq!(
+                get_process_io_priority(obs.raw()).expect("query pre-drop io"),
+                IoPriorityHint::VeryLow
+            );
+            assert_eq!(
+                get_process_page_priority(obs.raw()).expect("query pre-drop page"),
+                MemoryPriority::VeryLow
+            );
+        }
+
+        assert_eq!(
+            get_process_io_priority(obs.raw()).expect("query restored io"),
+            orig_io,
+            "I/O priority must restore to original value on Drop"
+        );
+        assert_eq!(
+            get_process_page_priority(obs.raw()).expect("query restored page"),
+            orig_page,
+            "Page priority must restore to original value on Drop"
+        );
     }
 }

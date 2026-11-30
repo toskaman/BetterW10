@@ -2,6 +2,7 @@
 
 pub mod control;
 pub mod handles;
+pub mod trace;
 pub mod tui;
 
 use std::ffi::c_void;
@@ -40,6 +41,11 @@ pub use control::{
 pub use handles::{
     parse_extended_handle_information, query_process_handles, HandleEntry, HandleQueryReport,
     ProcessHandleSummary,
+};
+pub use trace::{
+    decode_disk_io_event, decode_perfinfo_dpc_isr, qpc_ticks_to_us, run_stall_trace,
+    summarize_stall_events, DecodedDiskIo, DecodedDpcIsr, PerfInfoKind, StallAccumulator,
+    StallCulprit, StallTraceReport,
 };
 pub use tui::{
     is_interactive_console, render_tui_frame, run_tui, sort_and_filter_processes, SortColumn,

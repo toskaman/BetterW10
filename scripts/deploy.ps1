@@ -225,12 +225,24 @@ if (-not [string]::IsNullOrWhiteSpace($SourceBinDir)) {
             "win-cleaner.exe",
             "win-compress.exe",
             "win-shell-audit.exe",
-            "win-dns.exe"
+            "win-dns.exe",
+            "win-explorer-fix.exe",
+            "win-guard.exe",
+            "wt.exe",
+            "win-power.exe",
+            "win-startup-cache.exe",
+            "win-net.exe",
+            "win-io-boost.exe",
+            "win-media-audit.exe"
         )) {
             $srcFile = Join-Path $resolvedSource $binName
             if (Test-Path -LiteralPath $srcFile) {
                 Copy-Item -LiteralPath $srcFile -Destination (Join-Path $resolvedBinDir $binName) -Force
             }
+        }
+        $shimModule = Join-Path (Split-Path -Parent $PSScriptRoot) "scripts\WinTurbo.psm1"
+        if (Test-Path -LiteralPath $shimModule) {
+            Copy-Item -LiteralPath $shimModule -Destination (Join-Path (Split-Path -Parent $resolvedBinDir) "scripts\WinTurbo.psm1") -Force -ErrorAction SilentlyContinue
         }
     }
 }

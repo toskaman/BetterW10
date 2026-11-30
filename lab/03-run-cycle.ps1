@@ -48,7 +48,15 @@ $requiredBins = @(
     "win-cleaner.exe",
     "win-compress.exe",
     "win-shell-audit.exe",
-    "win-dns.exe"
+    "win-dns.exe",
+    "win-explorer-fix.exe",
+    "win-guard.exe",
+    "wt.exe",
+    "win-power.exe",
+    "win-startup-cache.exe",
+    "win-net.exe",
+    "win-io-boost.exe",
+    "win-media-audit.exe"
 )
 foreach ($b in $requiredBins) {
     $p = Join-Path $TargetBinDir $b
@@ -102,17 +110,32 @@ try {
         New-Item -ItemType Directory -Path "C:\win-turbo\bin", "C:\win-turbo\scripts", "C:\win-turbo\lab" -Force | Out-Null
     }
 
-    Write-Host "[COPY] Staging Rust release binaries & scripts into VM via Copy-VMFile..." -ForegroundColor Cyan
+    Write-Host "[COPY] Staging Rust release binaries & scripts into VM via Copy-Item -ToSession..." -ForegroundColor Cyan
     foreach ($b in ($requiredBins + @("tests-e2e.exe"))) {
         $src = Join-Path $TargetBinDir $b
         if (Test-Path -LiteralPath $src) {
-            Copy-VMFile -Name $VMName -SourcePath $src -DestinationPath "C:\win-turbo\bin\$b" -CreateFullPath -FileSource Host -Force
+            Copy-Item -LiteralPath $src -Destination "C:\win-turbo\bin\$b" -ToSession $session -Force
         }
     }
-    Copy-VMFile -Name $VMName -SourcePath (Join-Path $RepoRoot "scripts\deploy.ps1") -DestinationPath "C:\win-turbo\scripts\deploy.ps1" -CreateFullPath -FileSource Host -Force
-    Copy-VMFile -Name $VMName -SourcePath (Join-Path $RepoRoot "scripts\rollback.ps1") -DestinationPath "C:\win-turbo\scripts\rollback.ps1" -CreateFullPath -FileSource Host -Force
-    Copy-VMFile -Name $VMName -SourcePath (Join-Path $RepoRoot "lab\02-build-corpus.ps1") -DestinationPath "C:\win-turbo\lab\02-build-corpus.ps1" -CreateFullPath -FileSource Host -Force
-    Copy-VMFile -Name $VMName -SourcePath (Join-Path $RepoRoot "lab\04-soak-and-gates.ps1") -DestinationPath "C:\win-turbo\lab\04-soak-and-gates.ps1" -CreateFullPath -FileSource Host -Force
+    foreach ($pair in @(
+        @{ Src = (Join-Path $RepoRoot "scripts\deploy.ps1"); Dst = "C:\win-turbo\scripts\deploy.ps1" },
+        @{ Src = (Join-Path $RepoRoot "scripts\rollback.ps1"); Dst = "C:\win-turbo\scripts\rollback.ps1" },
+        @{ Src = (Join-Path $RepoRoot "scripts\WinTurbo.psm1"); Dst = "C:\win-turbo\scripts\WinTurbo.psm1" },
+        @{ Src = (Join-Path $RepoRoot "lab\02-build-corpus.ps1"); Dst = "C:\win-turbo\lab\02-build-corpus.ps1" },
+        @{ Src = (Join-Path $RepoRoot "lab\04-soak-and-gates.ps1"); Dst = "C:\win-turbo\lab\04-soak-and-gates.ps1" }
+    )) {
+        if (Test-Path -LiteralPath $pair.Src) {
+            $scriptText = [System.IO.File]::ReadAllText($pair.Src)
+            Invoke-Command -Session $session -ArgumentList @($pair.Dst, $scriptText) -ScriptBlock {
+                param($dstPath, $content)
+                $parent = Split-Path -Parent $dstPath
+                if ($parent -and -not (Test-Path -LiteralPath $parent)) {
+                    New-Item -ItemType Directory -Path $parent -Force | Out-Null
+                }
+                [System.IO.File]::WriteAllText($dstPath, $content, [System.Text.UTF8Encoding]::new($false))
+            }
+        }
+    }
 
     # Ensure deterministic corpus exists on D:\corpus
     $hasCorpus = Invoke-Command -Session $session -ScriptBlock {
@@ -275,6 +298,28 @@ try {
         $dnsBenchOut = (& "$binDir\win-dns.exe" serve --bench --bench-iters 100 --bench-delay-ms 10 --json | ConvertFrom-Json)
         $dnsSockOut = (& "$binDir\win-dns.exe" sockets --top 5 --json | ConvertFrom-Json)
 
+        # 7. Next-Wave 8-crate + v2 upgrades live VM smoke & micro-benchmarks
+        Write-Host "  [BENCH 7/7] Running Next-Wave 8-crate + v2 checks inside VM ..." -ForegroundColor Gray
+        $explorerOut = (& "$binDir\win-explorer-fix.exe" audit --json | ConvertFrom-Json)
+        $guardOut = (& "$binDir\win-guard.exe" status --json | ConvertFrom-Json)
+        $wtHashOut = (& "$binDir\wt.exe" hash $logDir --json | ConvertFrom-Json)
+        $powerOut = (& "$binDir\win-power.exe" audit --json | ConvertFrom-Json)
+        $powerPciOut = (& "$binDir\win-power.exe" pci-irq --json | ConvertFrom-Json)
+        $startupTmp = "D:\_bench_startup_tmp"
+        if (Test-Path $startupTmp) { cmd /c rd /s /q "$startupTmp" }
+        New-Item -ItemType Directory -Path $startupTmp -Force | Out-Null
+        $startupOut = (& "$binDir\win-startup-cache.exe" bench $startupTmp --size-mb 16 --json | ConvertFrom-Json)
+        if (Test-Path $startupTmp) { cmd /c rd /s /q "$startupTmp" }
+        $netStatsOut = (& "$binDir\win-net.exe" stats --json | ConvertFrom-Json)
+        $netBenchOut = (& "$binDir\win-net.exe" bench-loopback --iters 100 --json | ConvertFrom-Json)
+        $ioBoostOut = (& "$binDir\win-io-boost.exe" audit --drive C --json | ConvertFrom-Json)
+        $mediaOut = (& "$binDir\win-media-audit.exe" audit --json | ConvertFrom-Json)
+        $traceOut = (& "$binDir\win-telemetry.exe" trace --duration-secs 2 --json | ConvertFrom-Json)
+        $blTmp = "D:\_bench_blocklist.txt"
+        [System.IO.File]::WriteAllLines($blTmp, @("0.0.0.0 ads.example.com", "0.0.0.0 tracker.metrics.io", "0.0.0.0 doubleclick.net"))
+        $dnsBlockOut = (& "$binDir\win-dns.exe" block-check --blocklist $blTmp --domain "sub.ads.example.com" --iters 5000 --json | ConvertFrom-Json)
+        Remove-Item -LiteralPath $blTmp -Force -ErrorAction SilentlyContinue
+
         [ordered]@{
             modules = [ordered]@{
                 "ntfs-index" = [ordered]@{
@@ -299,12 +344,21 @@ try {
                 }
             }
             new_modules = [ordered]@{
-                "win-cleaner"     = $cleanerOut
-                "win-compress"    = $compressOut
-                "win-scheduler"   = $schedOut
-                "win-mem"         = $memOut
-                "win-shell-audit" = [ordered]@{ handlers_found = @($shellOut.handlers).Count; blocked_count = (@($shellOut.blocked_hkcu).Count + @($shellOut.blocked_hklm).Count); summary = $shellOut.summary }
-                "win-dns"         = [ordered]@{ bench = $dnsBenchOut; active_tcp = $dnsSockOut.total_tcp; active_udp = $dnsSockOut.total_udp }
+                "win-cleaner"       = $cleanerOut
+                "win-compress"      = $compressOut
+                "win-scheduler"     = $schedOut
+                "win-mem"           = $memOut
+                "win-shell-audit"   = [ordered]@{ handlers_found = @($shellOut.handlers).Count; blocked_count = (@($shellOut.blocked_hkcu).Count + @($shellOut.blocked_hklm).Count); summary = $shellOut.summary }
+                "win-dns"           = [ordered]@{ bench = $dnsBenchOut; block_check = $dnsBlockOut; active_tcp = $dnsSockOut.total_tcp; active_udp = $dnsSockOut.total_udp }
+                "win-explorer-fix"  = $explorerOut
+                "win-guard"         = $guardOut
+                "wt"                = $wtHashOut
+                "win-power"         = [ordered]@{ scheme = $powerOut.active_scheme_name; c_states_preserved = $powerOut.c_states_preserved; pci_scanned = $powerPciOut.total_devices_scanned; pci_flagged = $powerPciOut.flagged_count }
+                "win-startup-cache" = $startupOut
+                "win-net"           = [ordered]@{ ifaces = $netStatsOut.total_interface_count; tcp = $netStatsOut.total_tcp_connections; loopback_p50_us = $netBenchOut.p50_us }
+                "win-io-boost"      = $ioBoostOut
+                "win-media-audit"   = $mediaOut
+                "win-telemetry-trace" = [ordered]@{ captured = $traceOut.captured; total_events = $traceOut.total_events; dpc_max_us = $traceOut.dpc_max_us; verdict = $traceOut.verdict }
             }
         }
     }

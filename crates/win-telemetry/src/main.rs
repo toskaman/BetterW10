@@ -8,9 +8,9 @@ use win_safe::collect_self_metrics;
 use win_telemetry::{
     capture_snapshot, capture_snapshot_with_scratch, ctrl_stop_requested, install_ctrl_handler,
     is_ifeo_bare_taskmgr, is_interactive_console, kill_process, query_process_handles,
-    resume_process, run_telemetry_bench, run_tui, sanitize_ifeo_args, set_process_priority,
-    suspend_process, EtwTelemetrySession, OwnedPdhQuery, ProcessPriority, ProcessQueryScratch,
-    SortColumn, TelemetryResult, TuiConfig, ETW_SESSION_NAME,
+    resume_process, run_stall_trace, run_telemetry_bench, run_tui, sanitize_ifeo_args,
+    set_process_priority, suspend_process, EtwTelemetrySession, OwnedPdhQuery, ProcessPriority,
+    ProcessQueryScratch, SortColumn, TelemetryResult, TuiConfig, ETW_SESSION_NAME,
 };
 
 #[global_allocator]
@@ -111,6 +111,13 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Rolling NT Kernel Logger ETW stall attribution (DPC/ISR, HardFault, CSwitch, DiskIO).
+    Trace {
+        #[arg(long, default_value_t = 3)]
+        duration_secs: u64,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 fn main() {
@@ -168,6 +175,10 @@ fn main() {
                 quiet,
             }) => cmd_watch(interval_ms, etw, duration_secs, json, quiet),
             Some(Commands::Bench { seconds, hz, json }) => cmd_bench(seconds, hz, json),
+            Some(Commands::Trace {
+                duration_secs,
+                json,
+            }) => cmd_trace(duration_secs, json),
         }
     };
 
@@ -366,6 +377,47 @@ fn cmd_bench(seconds: u64, hz: f64, json: bool) -> TelemetryResult<()> {
             report.cpu_pct,
             report.self_metrics.handle_count,
         );
+    }
+    Ok(())
+}
+
+fn cmd_trace(duration_secs: u64, json: bool) -> TelemetryResult<()> {
+    let report = run_stall_trace(duration_secs)?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else if !report.captured {
+        println!(
+            "captured=false | verdict={} | note={}",
+            report.verdict,
+            report.note.as_deref().unwrap_or("unavailable"),
+        );
+    } else {
+        println!(
+            "events={} | dpc={} (max={:.1}us) | isr={} (max={:.1}us) | hard_faults={} | cswitch={} | disk_io={} ({:.1} KiB, max={:.1}us)",
+            report.total_events,
+            report.dpc_count,
+            report.dpc_max_us,
+            report.isr_count,
+            report.isr_max_us,
+            report.hard_fault_count,
+            report.context_switch_count,
+            report.disk_io_count,
+            report.disk_io_bytes as f64 / 1024.0,
+            report.disk_io_max_us,
+        );
+        println!("verdict: {}", report.verdict);
+        if !report.top_culprits.is_empty() {
+            println!(
+                "{:<10} {:<20} {:>8} {:>12} {:>12}",
+                "CATEGORY", "CULPRIT", "COUNT", "MAX_US", "TOTAL_US"
+            );
+            for c in &report.top_culprits {
+                println!(
+                    "{:<10} {:<20} {:>8} {:>12.1} {:>12.1}",
+                    c.category, c.identifier, c.count, c.max_us, c.total_us
+                );
+            }
+        }
     }
     Ok(())
 }

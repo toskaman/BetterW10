@@ -9,8 +9,9 @@ use clap::{Parser, Subcommand};
 use mimalloc::MiMalloc;
 use serde::Serialize;
 use win_cleaner::{
-    dedup_hardlink, fast_remove_dir_all, fast_remove_paths, find_duplicates, restore_manifest,
-    CleanerResult, DedupOptions, DupOptions, RemoveOptions,
+    dedup_hardlink, fast_remove_dir_all, fast_remove_paths, find_duplicates,
+    query_volume_trim_support, restore_manifest, run_retrim_for_paths, run_volume_retrim,
+    trim_file_extents, CleanerResult, DedupOptions, DupOptions, RemoveOptions, VolumeRetrimReport,
 };
 use win_safe::collect_self_metrics;
 
@@ -38,6 +39,9 @@ enum Commands {
         force: bool,
         #[arg(long, short = 'n')]
         dry_run: bool,
+        /// Issue safe post-delete volume retrim hint when hardware TRIM is supported.
+        #[arg(long)]
+        trim: bool,
         #[arg(long)]
         json: bool,
     },
@@ -71,11 +75,20 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Issue FSCTL_FILE_LEVEL_TRIM (for a file) or safe volume retrim (for a directory/drive).
+    Trim {
+        path: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
     /// Benchmark parallel Win32 delete vs std::fs::remove_dir_all on synthetic temp files.
     BenchRm {
         temp_dir: PathBuf,
         #[arg(long, default_value_t = 1000)]
         files: usize,
+        /// Issue safe post-delete volume retrim hint after parallel delete when supported.
+        #[arg(long)]
+        trim: bool,
         #[arg(long)]
         json: bool,
     },
@@ -89,6 +102,8 @@ struct BenchRmReport {
     parallel_ms: f64,
     speedup: f64,
     parallel_files_per_sec: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    retrim: Option<VolumeRetrimReport>,
 }
 
 fn main() {
@@ -98,8 +113,9 @@ fn main() {
             paths,
             force,
             dry_run,
+            trim,
             json,
-        } => cmd_rm(&paths, force, dry_run, json),
+        } => cmd_rm(&paths, force, dry_run, trim, json),
         Commands::Dupes {
             path,
             min_size,
@@ -118,11 +134,13 @@ fn main() {
             dry_run,
             json,
         } => cmd_restore(&manifest, dry_run, json),
+        Commands::Trim { path, json } => cmd_trim(&path, json),
         Commands::BenchRm {
             temp_dir,
             files,
+            trim,
             json,
-        } => cmd_bench_rm(&temp_dir, files, json),
+        } => cmd_bench_rm(&temp_dir, files, trim, json),
     };
 
     if let Err(err) = res {
@@ -131,7 +149,13 @@ fn main() {
     }
 }
 
-fn cmd_rm(paths: &[PathBuf], force: bool, dry_run: bool, json: bool) -> CleanerResult<()> {
+fn cmd_rm(
+    paths: &[PathBuf],
+    force: bool,
+    dry_run: bool,
+    trim: bool,
+    json: bool,
+) -> CleanerResult<()> {
     let report = fast_remove_paths(
         paths,
         &RemoveOptions {
@@ -141,12 +165,42 @@ fn cmd_rm(paths: &[PathBuf], force: bool, dry_run: bool, json: bool) -> CleanerR
         },
     )?;
 
+    let trim_reports: Option<Vec<VolumeRetrimReport>> = if trim {
+        if dry_run {
+            let mut simulated = Vec::with_capacity(paths.len());
+            for p in paths {
+                let supported = query_volume_trim_support(p)?;
+                simulated.push(VolumeRetrimReport {
+                    target_path: p.clone(),
+                    volume_mount: String::new(),
+                    trim_supported: supported,
+                    retrim_executed: false,
+                    method: "dry-run".to_string(),
+                    note: "dry-run: post-delete retrim skipped".to_string(),
+                });
+            }
+            Some(simulated)
+        } else {
+            Some(run_retrim_for_paths(paths)?)
+        }
+    } else {
+        None
+    };
+
     if json {
         let self_metrics = collect_self_metrics()?;
-        let payload = serde_json::json!({
-            "report": report,
-            "self_metrics": self_metrics,
-        });
+        let payload = if let Some(ref trims) = trim_reports {
+            serde_json::json!({
+                "report": report,
+                "trim_reports": trims,
+                "self_metrics": self_metrics,
+            })
+        } else {
+            serde_json::json!({
+                "report": report,
+                "self_metrics": self_metrics,
+            })
+        };
         println!(
             "{}",
             serde_json::to_string_pretty(&payload).expect("serialize rm report")
@@ -162,6 +216,64 @@ fn cmd_rm(paths: &[PathBuf], force: bool, dry_run: bool, json: bool) -> CleanerR
             report.bytes_removed,
             report.elapsed_ms,
         );
+        if let Some(ref trims) = trim_reports {
+            for t in trims {
+                println!(
+                    "  trim mount={} supported={} executed={} ({})",
+                    if t.volume_mount.is_empty() {
+                        t.target_path.display().to_string()
+                    } else {
+                        t.volume_mount.clone()
+                    },
+                    t.trim_supported,
+                    t.retrim_executed,
+                    t.note,
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn cmd_trim(path: &Path, json: bool) -> CleanerResult<()> {
+    if path.is_file() {
+        let rep = trim_file_extents(path)?;
+        if json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&rep).expect("serialize file trim report")
+            );
+        } else {
+            println!(
+                "path={} | trim_supported={} | executed={} | bytes={} | aligned={} | ranges={}/{} | {}",
+                rep.path.display(),
+                rep.trim_supported,
+                rep.executed,
+                rep.file_bytes,
+                rep.aligned_trim_bytes,
+                rep.ranges_processed,
+                rep.ranges_submitted,
+                rep.note,
+            );
+        }
+    } else {
+        let rep = run_volume_retrim(path)?;
+        if json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&rep).expect("serialize volume retrim report")
+            );
+        } else {
+            println!(
+                "path={} | mount={} | trim_supported={} | executed={} | method={} | {}",
+                rep.target_path.display(),
+                rep.volume_mount,
+                rep.trim_supported,
+                rep.retrim_executed,
+                rep.method,
+                rep.note,
+            );
+        }
     }
     Ok(())
 }
@@ -272,7 +384,7 @@ fn cmd_restore(manifest: &Path, dry_run: bool, json: bool) -> CleanerResult<()> 
     Ok(())
 }
 
-fn cmd_bench_rm(temp_dir: &Path, files: usize, json: bool) -> CleanerResult<()> {
+fn cmd_bench_rm(temp_dir: &Path, files: usize, trim: bool, json: bool) -> CleanerResult<()> {
     let seq_dir = temp_dir.join("bench_seq");
     let par_dir = temp_dir.join("bench_par");
     let cleanup_opts = RemoveOptions {
@@ -294,6 +406,12 @@ fn cmd_bench_rm(temp_dir: &Path, files: usize, json: bool) -> CleanerResult<()> 
     let _ = fast_remove_dir_all(&par_dir, &cleanup_opts)?;
     let parallel_ms = t_par.elapsed().as_secs_f64() * 1000.0;
 
+    let retrim = if trim {
+        Some(run_volume_retrim(temp_dir)?)
+    } else {
+        None
+    };
+
     let speedup = if parallel_ms > 0.0 {
         sequential_ms / parallel_ms
     } else {
@@ -312,6 +430,7 @@ fn cmd_bench_rm(temp_dir: &Path, files: usize, json: bool) -> CleanerResult<()> 
         parallel_ms,
         speedup,
         parallel_files_per_sec,
+        retrim,
     };
 
     if json {
@@ -328,6 +447,12 @@ fn cmd_bench_rm(temp_dir: &Path, files: usize, json: bool) -> CleanerResult<()> 
             report.speedup,
             report.parallel_files_per_sec,
         );
+        if let Some(ref t) = report.retrim {
+            println!(
+                "  trim mount={} supported={} executed={} ({})",
+                t.volume_mount, t.trim_supported, t.retrim_executed, t.note
+            );
+        }
     }
     Ok(())
 }

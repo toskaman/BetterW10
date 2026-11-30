@@ -742,6 +742,263 @@ pub fn current_process_metrics() -> WinResult<ProcessMetrics> {
     collect_self_metrics()
 }
 
+/// Priorité I/O d'un processus Windows (`IO_PRIORITY_HINT`, classe NT `ProcessIoPriority = 33`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[repr(u32)]
+pub enum IoPriorityHint {
+    VeryLow = 0,
+    Low = 1,
+    Normal = 2,
+    High = 3,
+}
+
+impl IoPriorityHint {
+    /// Convertit une valeur NT brute en `IoPriorityHint`.
+    pub fn from_raw(value: u32) -> WinResult<Self> {
+        match value {
+            0 => Ok(Self::VeryLow),
+            1 => Ok(Self::Low),
+            2 => Ok(Self::Normal),
+            3 => Ok(Self::High),
+            other => Err(WinError::Message(format!(
+                "invalid IO_PRIORITY_HINT value returned by kernel: {other}"
+            ))),
+        }
+    }
+}
+
+/// Priorité de pagination d'un processus Windows (`MEMORY_PRIORITY_*`, classe NT `ProcessPagePriority = 39`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[repr(u32)]
+pub enum MemoryPriority {
+    VeryLow = 1,
+    Low = 2,
+    Medium = 3,
+    BelowNormal = 4,
+    Normal = 5,
+}
+
+impl MemoryPriority {
+    /// Convertit une valeur NT brute en `MemoryPriority`.
+    pub fn from_raw(value: u32) -> WinResult<Self> {
+        match value {
+            1 => Ok(Self::VeryLow),
+            2 => Ok(Self::Low),
+            3 => Ok(Self::Medium),
+            4 => Ok(Self::BelowNormal),
+            5 => Ok(Self::Normal),
+            other => Err(WinError::Message(format!(
+                "invalid MEMORY_PRIORITY value returned by kernel: {other}"
+            ))),
+        }
+    }
+}
+
+const PROCESS_INFO_CLASS_IO_PRIORITY: u32 = 33;
+const PROCESS_INFO_CLASS_PAGE_PRIORITY: u32 = 39;
+const PROCESS_INFO_CLASS_PROTECTION: u32 = 61;
+
+type NtSetInformationProcessFn = unsafe extern "system" fn(
+    process_handle: HANDLE,
+    process_information_class: u32,
+    process_information: *const c_void,
+    process_information_length: u32,
+) -> i32;
+
+type NtQueryInformationProcessFn = unsafe extern "system" fn(
+    process_handle: HANDLE,
+    process_information_class: u32,
+    process_information: *mut c_void,
+    process_information_length: u32,
+    return_length: *mut u32,
+) -> i32;
+
+#[repr(C)]
+struct MemoryPriorityInformation {
+    memory_priority: u32,
+}
+
+#[repr(C)]
+struct PsProtection {
+    level: u8,
+}
+
+struct NtdllProcessApi {
+    set_info: NtSetInformationProcessFn,
+    query_info: NtQueryInformationProcessFn,
+}
+
+fn ntdll_process_api() -> WinResult<&'static NtdllProcessApi> {
+    static API: std::sync::OnceLock<Result<NtdllProcessApi, String>> = std::sync::OnceLock::new();
+
+    let res = API.get_or_init(|| {
+        const NTDLL_W: &[u16] = &[
+            b'n' as u16,
+            b't' as u16,
+            b'd' as u16,
+            b'l' as u16,
+            b'l' as u16,
+            b'.' as u16,
+            b'd' as u16,
+            b'l' as u16,
+            b'l' as u16,
+            0,
+        ];
+
+        // SAFETY: `NTDLL_W` est une chaîne UTF-16 terminée par NUL ; `ntdll.dll` est toujours chargé.
+        let module: HMODULE = unsafe { GetModuleHandleW(PCWSTR::from_raw(NTDLL_W.as_ptr())) }
+            .map_err(|e| format!("GetModuleHandleW(ntdll.dll) failed: {e}"))?;
+
+        // SAFETY: `module` est un handle valide de `ntdll.dll` et le littéral C est terminé par NUL.
+        let set_proc = unsafe {
+            GetProcAddress(
+                module,
+                PCSTR::from_raw(c"NtSetInformationProcess".as_ptr().cast::<u8>()),
+            )
+        }
+        .ok_or_else(|| "GetProcAddress(NtSetInformationProcess) returned null".to_string())?;
+
+        // SAFETY: `module` est un handle valide de `ntdll.dll` et le littéral C est terminé par NUL.
+        let query_proc = unsafe {
+            GetProcAddress(
+                module,
+                PCSTR::from_raw(c"NtQueryInformationProcess".as_ptr().cast::<u8>()),
+            )
+        }
+        .ok_or_else(|| "GetProcAddress(NtQueryInformationProcess) returned null".to_string())?;
+
+        // SAFETY: `NtSetInformationProcess` dans `ntdll.dll` suit exactement l'ABI `NtSetInformationProcessFn`.
+        let set_info: NtSetInformationProcessFn = unsafe {
+            std::mem::transmute::<unsafe extern "system" fn() -> isize, NtSetInformationProcessFn>(
+                set_proc,
+            )
+        };
+
+        // SAFETY: `NtQueryInformationProcess` dans `ntdll.dll` suit exactement l'ABI `NtQueryInformationProcessFn`.
+        let query_info: NtQueryInformationProcessFn = unsafe {
+            std::mem::transmute::<unsafe extern "system" fn() -> isize, NtQueryInformationProcessFn>(
+                query_proc,
+            )
+        };
+
+        Ok(NtdllProcessApi {
+            set_info,
+            query_info,
+        })
+    });
+
+    res.as_ref().map_err(|msg| WinError::Message(msg.clone()))
+}
+
+#[inline]
+fn ntstatus_to_result(context: &'static str, status: i32) -> WinResult<()> {
+    if status >= 0 {
+        Ok(())
+    } else {
+        Err(WinError::Win32 {
+            context,
+            code: status as u32,
+            message: format!("NTSTATUS 0x{:08X}", status as u32),
+        })
+    }
+}
+
+/// Définit la priorité I/O d'un processus (`NtSetInformationProcess`, classe `ProcessIoPriority = 33`).
+///
+/// Remarque : passer à `IoPriorityHint::High` requiert `SeIncreaseBasePriorityPrivilege`.
+pub fn set_process_io_priority(process: HANDLE, prio: IoPriorityHint) -> WinResult<()> {
+    let api = ntdll_process_api()?;
+    let raw: u32 = prio as u32;
+    // SAFETY: `raw` est un `u32` valide sur la pile pendant toute la durée de l'appel NT.
+    let status = unsafe {
+        (api.set_info)(
+            process,
+            PROCESS_INFO_CLASS_IO_PRIORITY,
+            (&raw as *const u32).cast::<c_void>(),
+            size_of::<u32>() as u32,
+        )
+    };
+    ntstatus_to_result("NtSetInformationProcess(ProcessIoPriority)", status)
+}
+
+/// Lit la priorité I/O courante d'un processus (`NtQueryInformationProcess`, classe `33`).
+pub fn get_process_io_priority(process: HANDLE) -> WinResult<IoPriorityHint> {
+    let api = ntdll_process_api()?;
+    let mut raw: u32 = 0;
+    let mut ret_len: u32 = 0;
+    // SAFETY: `raw` et `ret_len` sont valides et correctement alignés pour un `u32`.
+    let status = unsafe {
+        (api.query_info)(
+            process,
+            PROCESS_INFO_CLASS_IO_PRIORITY,
+            (&mut raw as *mut u32).cast::<c_void>(),
+            size_of::<u32>() as u32,
+            &mut ret_len,
+        )
+    };
+    ntstatus_to_result("NtQueryInformationProcess(ProcessIoPriority)", status)?;
+    IoPriorityHint::from_raw(raw)
+}
+
+/// Définit la priorité de pagination d'un processus (`NtSetInformationProcess`, classe `ProcessPagePriority = 39`).
+pub fn set_process_page_priority(process: HANDLE, prio: MemoryPriority) -> WinResult<()> {
+    let api = ntdll_process_api()?;
+    let info = MemoryPriorityInformation {
+        memory_priority: prio as u32,
+    };
+    // SAFETY: `info` est un POD `#[repr(C)]` de 4 octets valide pendant toute la durée de l'appel.
+    let status = unsafe {
+        (api.set_info)(
+            process,
+            PROCESS_INFO_CLASS_PAGE_PRIORITY,
+            (&info as *const MemoryPriorityInformation).cast::<c_void>(),
+            size_of::<MemoryPriorityInformation>() as u32,
+        )
+    };
+    ntstatus_to_result("NtSetInformationProcess(ProcessPagePriority)", status)
+}
+
+/// Lit la priorité de pagination courante d'un processus (`NtQueryInformationProcess`, classe `39`).
+pub fn get_process_page_priority(process: HANDLE) -> WinResult<MemoryPriority> {
+    let api = ntdll_process_api()?;
+    let mut info = MemoryPriorityInformation { memory_priority: 0 };
+    let mut ret_len: u32 = 0;
+    // SAFETY: `info` et `ret_len` sont valides et correctement alignés.
+    let status = unsafe {
+        (api.query_info)(
+            process,
+            PROCESS_INFO_CLASS_PAGE_PRIORITY,
+            (&mut info as *mut MemoryPriorityInformation).cast::<c_void>(),
+            size_of::<MemoryPriorityInformation>() as u32,
+            &mut ret_len,
+        )
+    };
+    ntstatus_to_result("NtQueryInformationProcess(ProcessPagePriority)", status)?;
+    MemoryPriority::from_raw(info.memory_priority)
+}
+
+/// Détermine si le processus cible est protégé (PP/PPL) via `ProcessProtectionInformation` (classe `61`).
+///
+/// `PS_PROTECTION` (1 octet) : les bits `0..3` encodent `Type` (`0 = None`, `1 = ProtectedLight`, `2 = Protected`).
+pub fn is_process_protected_ppl(process: HANDLE) -> WinResult<bool> {
+    let api = ntdll_process_api()?;
+    let mut prot = PsProtection { level: 0 };
+    let mut ret_len: u32 = 0;
+    // SAFETY: `prot` est un POD `#[repr(C)]` de 1 octet correspondant à `PS_PROTECTION`.
+    let status = unsafe {
+        (api.query_info)(
+            process,
+            PROCESS_INFO_CLASS_PROTECTION,
+            (&mut prot as *mut PsProtection).cast::<c_void>(),
+            size_of::<PsProtection>() as u32,
+            &mut ret_len,
+        )
+    };
+    ntstatus_to_result("NtQueryInformationProcess(ProcessProtectionInformation)", status)?;
+    let prot_type = prot.level & 0x07;
+    Ok(prot_type > 0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -766,5 +1023,78 @@ mod tests {
         // SAFETY: On passe volontairement un handle invalide pour vérifier le rejet.
         let res = unsafe { OwnedHandle::from_raw(INVALID_HANDLE_VALUE, "test") };
         assert!(matches!(res, Err(WinError::InvalidHandle { .. })));
+    }
+    #[test]
+    fn process_io_priority_roundtrip_restores_normal() {
+        // SAFETY: `GetCurrentProcess()` retourne un pseudo-handle valide sans ownership.
+        let current = unsafe { GetCurrentProcess() };
+        let original = get_process_io_priority(current).expect("get_process_io_priority failed");
+
+        struct RestoreGuard(HANDLE, IoPriorityHint);
+        impl Drop for RestoreGuard {
+            fn drop(&mut self) {
+                let _ = set_process_io_priority(self.0, self.1);
+            }
+        }
+        let _guard = RestoreGuard(current, original);
+
+        set_process_io_priority(current, IoPriorityHint::Low)
+            .expect("set_process_io_priority(Low) failed");
+        assert_eq!(
+            get_process_io_priority(current).expect("readback Low failed"),
+            IoPriorityHint::Low
+        );
+
+        set_process_io_priority(current, IoPriorityHint::VeryLow)
+            .expect("set_process_io_priority(VeryLow) failed");
+        assert_eq!(
+            get_process_io_priority(current).expect("readback VeryLow failed"),
+            IoPriorityHint::VeryLow
+        );
+
+        set_process_io_priority(current, IoPriorityHint::Normal)
+            .expect("set_process_io_priority(Normal) failed");
+        assert_eq!(
+            get_process_io_priority(current).expect("readback Normal failed"),
+            IoPriorityHint::Normal
+        );
+    }
+
+    #[test]
+    fn process_page_priority_roundtrip_restores_normal() {
+        // SAFETY: `GetCurrentProcess()` retourne un pseudo-handle valide sans ownership.
+        let current = unsafe { GetCurrentProcess() };
+        let original = get_process_page_priority(current).expect("get_process_page_priority failed");
+
+        struct RestoreGuard(HANDLE, MemoryPriority);
+        impl Drop for RestoreGuard {
+            fn drop(&mut self) {
+                let _ = set_process_page_priority(self.0, self.1);
+            }
+        }
+        let _guard = RestoreGuard(current, original);
+
+        set_process_page_priority(current, MemoryPriority::VeryLow)
+            .expect("set_process_page_priority(VeryLow) failed");
+        assert_eq!(
+            get_process_page_priority(current).expect("readback VeryLow failed"),
+            MemoryPriority::VeryLow
+        );
+
+        set_process_page_priority(current, MemoryPriority::Normal)
+            .expect("set_process_page_priority(Normal) failed");
+        assert_eq!(
+            get_process_page_priority(current).expect("readback Normal failed"),
+            MemoryPriority::Normal
+        );
+    }
+
+    #[test]
+    fn current_process_is_not_ppl_protected() {
+        // SAFETY: `GetCurrentProcess()` retourne un pseudo-handle valide sans ownership.
+        let current = unsafe { GetCurrentProcess() };
+        let protected =
+            is_process_protected_ppl(current).expect("is_process_protected_ppl must succeed");
+        assert!(!protected);
     }
 }

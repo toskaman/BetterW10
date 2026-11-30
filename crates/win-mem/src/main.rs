@@ -4,19 +4,37 @@
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 use std::process::ExitCode;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use clap::{Parser, Subcommand};
-use win_mem::{
-    query_memory_pressure, MemError, StandbyPurgeController, StandbyPurgePolicy,
-    SystemMemoryListCommand,
+use windows::Win32::Foundation::BOOL;
+use windows::Win32::System::Console::{
+    SetConsoleCtrlHandler, CTRL_BREAK_EVENT, CTRL_CLOSE_EVENT, CTRL_C_EVENT,
 };
+use win_mem::{
+    query_memory_pressure, query_system_performance, MemError, StandbyPurgeController,
+    StandbyPurgePolicy, SystemMemoryListCommand, WorkingSetGuard,
+};
+
+static PROTECT_STOP_FLAG: AtomicBool = AtomicBool::new(false);
+
+unsafe extern "system" fn protect_ctrl_handler(ctrl_type: u32) -> BOOL {
+    if matches!(
+        ctrl_type,
+        CTRL_C_EVENT | CTRL_BREAK_EVENT | CTRL_CLOSE_EVENT
+    ) {
+        PROTECT_STOP_FLAG.store(true, Ordering::SeqCst);
+        return BOOL(1);
+    }
+    BOOL(0)
+}
 
 #[derive(Debug, Parser)]
 #[command(
     name = "win-mem",
     version,
-    about = "Pressure-gated Windows 10 Standby List & memory monitor"
+    about = "Pressure-gated Windows 10 Standby List, hard-fault & working-set guard"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -25,19 +43,26 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Display live system physical & commit memory pressure
+    /// Display live system physical, commit & hard-fault paging telemetry
     Status {
         #[arg(long)]
         json: bool,
     },
-    /// Conditionally purge Windows Standby List when below free RAM threshold
+    /// Conditionally purge Windows Standby List (surgical low-priority by default; --full-standby for class 4)
     Purge {
+        /// Purge all standby priorities (SystemMemoryListCommand::PurgeStandbyList = 4)
         #[arg(long)]
+        full_standby: bool,
+        /// Legacy alias (default behavior is now low-priority surgical purge)
+        #[arg(long, conflicts_with = "full_standby")]
         low_priority_only: bool,
         #[arg(long, default_value_t = 80)]
         threshold_pct: u32,
         #[arg(long, default_value_t = 1024)]
         threshold_mb: u64,
+        /// Require at least <delta> PageReadCount hard-fault pages over a brief sample window
+        #[arg(long)]
+        min_hard_faults: Option<u32>,
         #[arg(long)]
         force: bool,
         /// Evaluate policy without calling NtSetSystemInformation
@@ -46,7 +71,7 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Watch memory pressure periodically and purge only above threshold + cooldown
+    /// Watch memory pressure periodically and purge only above threshold + cooldown (+ optional hard-fault gate)
     Watch {
         #[arg(long, default_value_t = 2000)]
         interval_ms: u64,
@@ -56,10 +81,27 @@ enum Command {
         threshold_mb: u64,
         #[arg(long, default_value_t = 60)]
         cooldown_secs: u64,
+        /// Purge all standby priorities (SystemMemoryListCommand::PurgeStandbyList = 4)
         #[arg(long)]
+        full_standby: bool,
+        /// Legacy alias (default behavior is now low-priority surgical purge)
+        #[arg(long, conflicts_with = "full_standby")]
         low_priority_only: bool,
+        /// Require at least <delta> PageReadCount hard-fault pages between ticks before purging
+        #[arg(long)]
+        min_hard_faults: Option<u32>,
         #[arg(long)]
         max_ticks: Option<u64>,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Apply a capped hard minimum working-set guard to a non-PPL PID, auto-releasing on Ctrl+C or timeout
+    Protect {
+        pid: u32,
+        #[arg(long, default_value_t = 2)]
+        duration_secs: u64,
         #[arg(long)]
         dry_run: bool,
         #[arg(long)]
@@ -71,43 +113,58 @@ fn format_mb(bytes: u64) -> f64 {
     bytes as f64 / (1024.0 * 1024.0)
 }
 
+fn resolve_purge_command(full_standby: bool, _low_priority_only: bool) -> SystemMemoryListCommand {
+    if full_standby {
+        SystemMemoryListCommand::PurgeStandbyList
+    } else {
+        SystemMemoryListCommand::PurgeLowPriorityStandbyList
+    }
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.cmd {
-        Command::Status { json } => match query_memory_pressure() {
-            Ok(snap) => {
+        Command::Status { json } => match (query_memory_pressure(), query_system_performance()) {
+            (Ok(snap), Ok(perf)) => {
                 if json {
-                    println!("{}", serde_json::to_string_pretty(&snap).unwrap_or_default());
+                    let payload = serde_json::json!({
+                        "memory": snap,
+                        "performance": perf,
+                    });
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&payload).unwrap_or_default()
+                    );
                 } else {
                     println!(
-                        "load={}% avail={:.0}MB / {:.0}MB pagefile_avail={:.0}MB / {:.0}MB",
+                        "load={}% avail={:.0}MB / {:.0}MB pagefile_avail={:.0}MB / {:.0}MB page_reads={} page_read_ios={}",
                         snap.memory_load_pct,
                         format_mb(snap.avail_phys_bytes),
                         format_mb(snap.total_phys_bytes),
                         format_mb(snap.avail_pagefile_bytes),
                         format_mb(snap.total_pagefile_bytes),
+                        perf.page_read_count,
+                        perf.page_read_io_count,
                     );
                 }
                 ExitCode::SUCCESS
             }
-            Err(err) => {
+            (Err(err), _) | (_, Err(err)) => {
                 eprintln!("win-mem status error: {err}");
                 ExitCode::FAILURE
             }
         },
         Command::Purge {
+            full_standby,
             low_priority_only,
             threshold_pct,
             threshold_mb,
+            min_hard_faults,
             force,
             dry_run,
             json,
         } => {
-            let cmd = if low_priority_only {
-                SystemMemoryListCommand::PurgeLowPriorityStandbyList
-            } else {
-                SystemMemoryListCommand::PurgeStandbyList
-            };
+            let cmd = resolve_purge_command(full_standby, low_priority_only);
             let policy = StandbyPurgePolicy {
                 trigger_memory_load_pct: threshold_pct,
                 trigger_avail_phys_bytes: threshold_mb.saturating_mul(1024 * 1024),
@@ -115,17 +172,24 @@ fn main() -> ExitCode {
                 command: cmd,
                 dry_run,
             };
-            let mut ctrl = StandbyPurgeController::new(policy);
+            let mut ctrl = StandbyPurgeController::new(policy).with_min_hard_faults(min_hard_faults);
+            if min_hard_faults.is_some() && !force {
+                if let Ok(base) = query_system_performance() {
+                    ctrl.seed_performance_baseline(base);
+                    std::thread::sleep(Duration::from_millis(250));
+                }
+            }
             match ctrl.poll_and_purge_if_needed(force) {
                 Ok(out) => {
                     if json {
                         println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
                     } else {
                         println!(
-                            "purged={} dry_run={} under_pressure={} load={}% avail={:.0}MB->{:.0}MB",
+                            "purged={} dry_run={} under_pressure={} fault_gated={} load={}% avail={:.0}MB->{:.0}MB",
                             out.purged,
                             out.dry_run,
                             out.under_pressure,
+                            out.hard_fault_gated,
                             out.before.memory_load_pct,
                             format_mb(out.before.avail_phys_bytes),
                             format_mb(out.after.avail_phys_bytes),
@@ -148,16 +212,14 @@ fn main() -> ExitCode {
             threshold_pct,
             threshold_mb,
             cooldown_secs,
+            full_standby,
             low_priority_only,
+            min_hard_faults,
             max_ticks,
             dry_run,
             json,
         } => {
-            let cmd = if low_priority_only {
-                SystemMemoryListCommand::PurgeLowPriorityStandbyList
-            } else {
-                SystemMemoryListCommand::PurgeStandbyList
-            };
+            let cmd = resolve_purge_command(full_standby, low_priority_only);
             let policy = StandbyPurgePolicy {
                 trigger_memory_load_pct: threshold_pct,
                 trigger_avail_phys_bytes: threshold_mb.saturating_mul(1024 * 1024),
@@ -165,18 +227,24 @@ fn main() -> ExitCode {
                 command: cmd,
                 dry_run,
             };
-            let mut ctrl = StandbyPurgeController::new(policy);
+            let mut ctrl = StandbyPurgeController::new(policy).with_min_hard_faults(min_hard_faults);
+            if min_hard_faults.is_some() {
+                if let Ok(base) = query_system_performance() {
+                    ctrl.seed_performance_baseline(base);
+                }
+            }
             let mut ticks = 0u64;
             loop {
                 match ctrl.poll_and_purge_if_needed(false) {
                     Ok(out) => {
                         if json {
                             println!("{}", serde_json::to_string(&out).unwrap_or_default());
-                        } else if out.purged || out.dry_run && out.under_pressure {
+                        } else if out.purged || (out.dry_run && out.under_pressure) {
                             println!(
-                                "[tick {ticks}] purged={} dry_run={} load={}% avail={:.0}MB",
+                                "[tick {ticks}] purged={} dry_run={} fault_gated={} load={}% avail={:.0}MB",
                                 out.purged,
                                 out.dry_run,
+                                out.hard_fault_gated,
                                 out.before.memory_load_pct,
                                 format_mb(out.after.avail_phys_bytes),
                             );
@@ -194,6 +262,69 @@ fn main() -> ExitCode {
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(interval_ms.max(50)));
+            }
+            ExitCode::SUCCESS
+        }
+        Command::Protect {
+            pid,
+            duration_secs,
+            dry_run,
+            json,
+        } => {
+            PROTECT_STOP_FLAG.store(false, Ordering::SeqCst);
+            // SAFETY: `protect_ctrl_handler` matches `PHANDLER_ROUTINE` ABI and only updates an `AtomicBool`.
+            let _ = unsafe { SetConsoleCtrlHandler(Some(protect_ctrl_handler), true) };
+
+            let mut guard = match WorkingSetGuard::acquire(pid, dry_run) {
+                Ok(g) => g,
+                Err(MemError::PrivilegeNotHeld) => {
+                    eprintln!("win-mem protect requires quota privileges for PID {pid} (use --dry-run to inspect)");
+                    return ExitCode::from(5);
+                }
+                Err(err) => {
+                    eprintln!("win-mem protect error: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+
+            let snap = *guard.snapshot();
+            if !dry_run && duration_secs > 0 {
+                let deadline = Instant::now() + Duration::from_secs(duration_secs);
+                while Instant::now() < deadline && !PROTECT_STOP_FLAG.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
+            let interrupted = PROTECT_STOP_FLAG.load(Ordering::SeqCst);
+            let release_err = guard.release().err();
+
+            if json {
+                let payload = serde_json::json!({
+                    "guard": snap,
+                    "duration_secs": duration_secs,
+                    "interrupted": interrupted,
+                    "released": release_err.is_none(),
+                    "release_error": release_err.as_ref().map(|e| e.to_string()),
+                });
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&payload).unwrap_or_default()
+                );
+            } else {
+                println!(
+                    "pid={} dry_run={} current_ws={:.1}MB capped_min={:.1}MB duration={}s interrupted={} released={}",
+                    snap.pid,
+                    snap.dry_run,
+                    format_mb(snap.current_ws_bytes),
+                    format_mb(snap.capped_min_ws_bytes as u64),
+                    duration_secs,
+                    interrupted,
+                    release_err.is_none(),
+                );
+            }
+
+            if let Some(err) = release_err {
+                eprintln!("win-mem protect release error: {err}");
+                return ExitCode::FAILURE;
             }
             ExitCode::SUCCESS
         }

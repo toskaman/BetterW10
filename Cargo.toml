@@ -13,6 +13,14 @@ members = [
     "crates/win-compress",
     "crates/win-shell-audit",
     "crates/win-dns",
+    "crates/win-explorer-fix",
+    "crates/win-guard",
+    "crates/win-cli-shims",
+    "crates/win-power",
+    "crates/win-startup-cache",
+    "crates/win-net",
+    "crates/win-io-boost",
+    "crates/win-media-audit",
     "tests-e2e",
 ]
 

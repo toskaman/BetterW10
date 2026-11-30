@@ -13,7 +13,11 @@ pub use dedup::{
 pub use dupes::{find_duplicates, DupOptions, DuplicateFile, DuplicateGroup, DuplicateReport};
 pub use error::{CleanerError, CleanerResult};
 pub use rm::{fast_remove_dir_all, fast_remove_paths, RemoveOptions, RemoveReport};
-pub use win_fs::{get_file_attributes, get_file_identity, set_readonly_attribute, FileIdentity};
+pub use win_fs::{
+    get_file_attributes, get_file_identity, query_volume_trim_support, run_retrim_for_paths,
+    run_volume_retrim, set_readonly_attribute, trim_file_extents, FileIdentity, FileTrimReport,
+    VolumeRetrimReport,
+};
 
 #[cfg(test)]
 mod tests {
@@ -323,5 +327,49 @@ mod tests {
         let rep = fast_remove_dir_all(tmp.path(), &RemoveOptions::default()).expect("rm long path");
         assert!(rep.files_deleted >= 1);
         assert!(!deep_file.exists());
+    }
+
+    #[test]
+    fn query_volume_trim_support_on_system_temp_drive() {
+        let temp = std::env::temp_dir();
+        let supported = query_volume_trim_support(&temp)
+            .expect("query_volume_trim_support must succeed cleanly on temp drive");
+        // Verify type & graceful handling of non-local UNC path without crashing
+        let _ = supported;
+        let unc = query_volume_trim_support(Path::new(r"\\127.0.0.1\nonexistent_share\file.bin"))
+            .expect("UNC path must return Ok(false) gracefully");
+        assert!(!unc);
+    }
+
+    #[test]
+    fn trim_file_extents_on_temp_file_handles_cleanly() {
+        let tmp = TempDirGuard::new("trim_extents");
+        let file_path = tmp.path().join("trim_target.bin");
+        let payload = vec![0xA5u8; 64 * 1024];
+        fs::write(&file_path, &payload).expect("write 64KiB temp file");
+
+        let report = trim_file_extents(&file_path).expect("trim_file_extents must not crash");
+        assert_eq!(report.file_bytes, 64 * 1024);
+        if report.trim_supported && report.executed {
+            assert_eq!(report.aligned_trim_bytes, 64 * 1024);
+            assert_eq!(report.ranges_submitted, 1);
+        }
+
+        // Small (< 4KiB) file must return cleanly with executed = false
+        let tiny_path = tmp.path().join("tiny.bin");
+        fs::write(&tiny_path, b"tiny").expect("write tiny file");
+        let tiny_rep = trim_file_extents(&tiny_path).expect("tiny trim_file_extents");
+        assert_eq!(tiny_rep.file_bytes, 4);
+        assert!(!tiny_rep.executed);
+
+        // Directory must return InvalidInput
+        assert!(matches!(
+            trim_file_extents(tmp.path()),
+            Err(CleanerError::InvalidInput(_))
+        ));
+
+        // Volume retrim helper on temp directory must never crash even without elevation
+        let retrim = run_volume_retrim(tmp.path()).expect("run_volume_retrim");
+        assert!(!retrim.volume_mount.is_empty());
     }
 }

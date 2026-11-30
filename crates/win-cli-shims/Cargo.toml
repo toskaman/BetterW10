@@ -1,0 +1,30 @@
+[package]
+name = "win-cli-shims"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "wt"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+blake3 = { workspace = true }
+clap = { workspace = true }
+fast-copy = { path = "../fast-copy" }
+fast-parse = { path = "../fast-parse" }
+mimalloc = { workspace = true }
+ntfs-index = { path = "../ntfs-index" }
+rayon = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+win-cleaner = { path = "../win-cleaner" }
+win-compress = { path = "../win-compress" }
+win-safe = { workspace = true }
+win-telemetry = { path = "../win-telemetry" }
+windows = { workspace = true }

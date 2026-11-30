@@ -24,9 +24,11 @@ use win_safe::{
 };
 use windows::core::{PCSTR, PCWSTR};
 use windows::Win32::Foundation::{
-    GetLastError, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_HANDLE_EOF, ERROR_IO_PENDING,
-    ERROR_MORE_DATA, ERROR_NO_MORE_FILES, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS, FILETIME,
-    GENERIC_READ, GENERIC_WRITE, HANDLE, HMODULE, INVALID_HANDLE_VALUE, LUID, WIN32_ERROR,
+    GetLastError, ERROR_ALREADY_EXISTS, ERROR_BLOCK_TOO_MANY_REFERENCES, ERROR_FILE_NOT_FOUND,
+    ERROR_HANDLE_EOF, ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_IO_PENDING,
+    ERROR_MORE_DATA, ERROR_NOT_SAME_DEVICE, ERROR_NOT_SUPPORTED, ERROR_NO_MORE_FILES,
+    ERROR_PATH_NOT_FOUND, ERROR_SUCCESS, FILETIME, GENERIC_READ, GENERIC_WRITE, HANDLE, HMODULE,
+    INVALID_HANDLE_VALUE, LUID, WIN32_ERROR,
 };
 use windows::Win32::Security::{
     AdjustTokenPrivileges, LookupPrivilegeValueW, LUID_AND_ATTRIBUTES, SE_PRIVILEGE_ENABLED,
@@ -35,27 +37,36 @@ use windows::Win32::Security::{
 use windows::Win32::Storage::FileSystem::{
     CreateDirectoryW, CreateFileW, FileAllocationInfo, FileBasicInfo, FileEndOfFileInfo,
     FileRenameInfo, FindClose, FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW,
-    FindNextFileW, GetFileAttributesExW, GetFileAttributesW, GetFileInformationByHandle,
-    GetFileExInfoStandard, GetVolumeNameForVolumeMountPointW, GetVolumePathNameW, MoveFileExW,
-    ReadFile, SetFileAttributesW, SetFileInformationByHandle, SetFileTime, WriteFile,
+    FindNextFileW, GetDiskFreeSpaceW, GetFileAttributesExW, GetFileAttributesW,
+    GetFileExInfoStandard, GetFileInformationByHandle, GetVolumeInformationW,
+    GetVolumeNameForVolumeMountPointW, GetVolumePathNameW, MoveFileExW, ReadFile,
+    SetFileAttributesW, SetFileInformationByHandle, SetFilePointerEx, SetFileTime, WriteFile,
     BY_HANDLE_FILE_INFORMATION, CREATE_ALWAYS, FILE_ALLOCATION_INFO, FILE_ATTRIBUTE_ARCHIVE,
     FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NORMAL,
     FILE_ATTRIBUTE_NOT_CONTENT_INDEXED, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT,
-    FILE_ATTRIBUTE_SYSTEM, FILE_ATTRIBUTE_TEMPORARY, FILE_BASIC_INFO, FILE_END_OF_FILE_INFO,
-    FILE_FLAGS_AND_ATTRIBUTES, FILE_FLAG_NO_BUFFERING, FILE_FLAG_OVERLAPPED,
-    FILE_FLAG_SEQUENTIAL_SCAN, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    FILE_WRITE_FLAGS, FILE_WRITE_FLAGS_NONE, FIND_FIRST_EX_LARGE_FETCH, INVALID_FILE_ATTRIBUTES,
-    IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, IORING_BUFFER_REF, IORING_BUFFER_REF_0, IORING_CQE,
-    IORING_HANDLE_REF, IORING_HANDLE_REF_0, IORING_REF_RAW, IORING_SQE_FLAGS, IOSQE_FLAGS_NONE,
-    MOVEFILE_REPLACE_EXISTING, OPEN_EXISTING, WIN32_FILE_ATTRIBUTE_DATA, WIN32_FIND_DATAW,
+    FILE_ATTRIBUTE_SPARSE_FILE, FILE_ATTRIBUTE_SYSTEM, FILE_ATTRIBUTE_TEMPORARY, FILE_BASIC_INFO,
+    FILE_BEGIN, FILE_END_OF_FILE_INFO, FILE_FLAGS_AND_ATTRIBUTES, FILE_FLAG_NO_BUFFERING,
+    FILE_FLAG_OVERLAPPED, FILE_FLAG_SEQUENTIAL_SCAN, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, FILE_WRITE_FLAGS, FILE_WRITE_FLAGS_NONE, FIND_FIRST_EX_LARGE_FETCH,
+    INVALID_FILE_ATTRIBUTES, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, IORING_BUFFER_REF,
+    IORING_BUFFER_REF_0, IORING_CQE, IORING_HANDLE_REF, IORING_HANDLE_REF_0, IORING_REF_RAW,
+    IORING_SQE_FLAGS, IOSQE_FLAGS_NONE, MOVEFILE_REPLACE_EXISTING, OPEN_EXISTING,
+    WIN32_FILE_ATTRIBUTE_DATA, WIN32_FIND_DATAW,
 };
-use windows::Win32::System::Ioctl::IOCTL_STORAGE_QUERY_PROPERTY;
+use windows::Win32::System::Ioctl::{
+    DUPLICATE_EXTENTS_DATA, FILE_ALLOCATED_RANGE_BUFFER, FILE_ZERO_DATA_INFORMATION,
+    FSCTL_DUPLICATE_EXTENTS_TO_FILE, FSCTL_QUERY_ALLOCATED_RANGES, FSCTL_SET_SPARSE,
+    FSCTL_SET_ZERO_DATA, IOCTL_STORAGE_QUERY_PROPERTY,
+};
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::Memory::{
     GetLargePageMinimum, VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_LARGE_PAGES, MEM_RELEASE,
     MEM_RESERVE, PAGE_READWRITE,
 };
 use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+use windows::Win32::System::SystemServices::{
+    FILE_SUPPORTS_BLOCK_REFCOUNTING, FILE_SUPPORTS_SPARSE_FILES,
+};
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken, INFINITE};
 use windows::Win32::System::IO::{
     CancelIoEx, CreateIoCompletionPort, DeviceIoControl, GetQueuedCompletionStatus, OVERLAPPED,
@@ -831,6 +842,34 @@ pub struct CopyConfig {
     pub use_ioring: bool,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CopyOptions {
+    pub base: CopyConfig,
+    pub sparse: bool,
+    pub clone_refs: bool,
+}
+
+impl From<CopyConfig> for CopyOptions {
+    fn from(base: CopyConfig) -> Self {
+        Self {
+            base,
+            sparse: false,
+            clone_refs: false,
+        }
+    }
+}
+
+impl From<&CopyConfig> for CopyOptions {
+    fn from(base: &CopyConfig) -> Self {
+        Self {
+            base: base.clone(),
+            sparse: false,
+            clone_refs: false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CopyReport {
     pub engine: String,
@@ -849,6 +888,14 @@ pub struct CopyReport {
     pub large_pages_used: bool,
     #[serde(default)]
     pub ioring_used: bool,
+    #[serde(default)]
+    pub sparse_files_copied: u64,
+    #[serde(default)]
+    pub sparse_holes_skipped_bytes: u64,
+    #[serde(default)]
+    pub refs_cloned_files: u64,
+    #[serde(default)]
+    pub refs_cloned_bytes: u64,
     pub elapsed_ms: f64,
     pub throughput_mib_s: f64,
     pub files_per_sec: f64,
@@ -2697,7 +2744,502 @@ fn run_iocp_transfer(
     })
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct VolumeCapabilities {
+    supports_sparse: bool,
+    supports_block_refcounting: bool,
+    cluster_size: u64,
+}
+
+fn resolve_volume_root_wide(path: &Path) -> Option<Vec<u16>> {
+    if let Some(vol_dev) = resolve_volume_device_path(path) {
+        let with_slash = if vol_dev.ends_with('\\') {
+            vol_dev
+        } else {
+            format!("{vol_dev}\\")
+        };
+        return Some(to_wide_null(&with_slash));
+    }
+
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().ok()?.join(path)
+    };
+    let mut probe = abs.as_path();
+    while !probe.exists() {
+        match probe.parent() {
+            Some(p) if !p.as_os_str().is_empty() => probe = p,
+            _ => break,
+        }
+    }
+    let probe_wide = to_wide_null(probe);
+    let mut root_buf = vec![0u16; 512];
+    // SAFETY: `probe_wide` est NUL-terminé et `root_buf` est valide en écriture.
+    if unsafe { GetVolumePathNameW(PCWSTR(probe_wide.as_ptr()), &mut root_buf) }.is_ok() {
+        let len = root_buf
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(root_buf.len());
+        if len > 0 {
+            root_buf.truncate(len + 1);
+            return Some(root_buf);
+        }
+    }
+    None
+}
+
+fn query_volume_capabilities(path: &Path) -> VolumeCapabilities {
+    let Some(root_wide) = resolve_volume_root_wide(path) else {
+        return VolumeCapabilities {
+            supports_sparse: false,
+            supports_block_refcounting: false,
+            cluster_size: SECTOR_ALIGNMENT as u64,
+        };
+    };
+
+    let mut fs_flags: u32 = 0;
+    // SAFETY: `root_wide` est UTF-16 NUL-terminé; `fs_flags` est un pointeur de sortie valide.
+    let got_flags = unsafe {
+        GetVolumeInformationW(
+            PCWSTR(root_wide.as_ptr()),
+            None,
+            None,
+            None,
+            Some(&mut fs_flags),
+            None,
+        )
+    }
+    .is_ok();
+
+    let mut sectors_per_cluster: u32 = 0;
+    let mut bytes_per_sector: u32 = 0;
+    // SAFETY: `root_wide` est UTF-16 NUL-terminé; les pointeurs de sortie sont valides.
+    let got_space = unsafe {
+        GetDiskFreeSpaceW(
+            PCWSTR(root_wide.as_ptr()),
+            Some(&mut sectors_per_cluster),
+            Some(&mut bytes_per_sector),
+            None,
+            None,
+        )
+    }
+    .is_ok();
+
+    let cluster_size = if got_space && sectors_per_cluster > 0 && bytes_per_sector > 0 {
+        u64::from(sectors_per_cluster) * u64::from(bytes_per_sector)
+    } else {
+        SECTOR_ALIGNMENT as u64
+    };
+
+    VolumeCapabilities {
+        supports_sparse: got_flags && (fs_flags & FILE_SUPPORTS_SPARSE_FILES) != 0,
+        supports_block_refcounting: got_flags && (fs_flags & FILE_SUPPORTS_BLOCK_REFCOUNTING) != 0,
+        cluster_size,
+    }
+}
+
+fn same_volume(src: &Path, dst: &Path) -> bool {
+    match (
+        resolve_volume_device_path(src),
+        resolve_volume_device_path(dst),
+    ) {
+        (Some(a), Some(b)) => a.eq_ignore_ascii_case(&b),
+        _ => false,
+    }
+}
+
+pub fn set_file_sparse(handle: &OwnedHandle) -> CopyResult<()> {
+    let mut returned: u32 = 0;
+    // SAFETY: `handle.raw()` est un handle ouvert en écriture; `FSCTL_SET_SPARSE` sans tampon d'entrée active l'attribut sparse.
+    unsafe {
+        DeviceIoControl(
+            handle.raw(),
+            FSCTL_SET_SPARSE,
+            None,
+            0,
+            None,
+            0,
+            Some(&mut returned),
+            None,
+        )
+    }
+    .map_err(|e| WinError::from_windows("DeviceIoControl(FSCTL_SET_SPARSE)", e))?;
+    Ok(())
+}
+
+pub fn set_file_zero_data(handle: &OwnedHandle, offset: u64, len: u64) -> CopyResult<()> {
+    if len == 0 {
+        return Ok(());
+    }
+    let start = i64::try_from(offset).unwrap_or(i64::MAX);
+    let beyond = i64::try_from(offset.saturating_add(len)).unwrap_or(i64::MAX);
+    let info = FILE_ZERO_DATA_INFORMATION {
+        FileOffset: start,
+        BeyondFinalZero: beyond,
+    };
+    let mut returned: u32 = 0;
+    // SAFETY: `handle.raw()` est un handle ouvert en écriture et `info` a le layout exact `FILE_ZERO_DATA_INFORMATION`.
+    unsafe {
+        DeviceIoControl(
+            handle.raw(),
+            FSCTL_SET_ZERO_DATA,
+            Some((&info as *const FILE_ZERO_DATA_INFORMATION).cast::<c_void>()),
+            size_of::<FILE_ZERO_DATA_INFORMATION>() as u32,
+            None,
+            0,
+            Some(&mut returned),
+            None,
+        )
+    }
+    .map_err(|e| WinError::from_windows("DeviceIoControl(FSCTL_SET_ZERO_DATA)", e))?;
+    Ok(())
+}
+
+pub fn query_allocated_ranges(
+    handle: &OwnedHandle,
+    file_size: u64,
+) -> CopyResult<Vec<FILE_ALLOCATED_RANGE_BUFFER>> {
+    if file_size == 0 {
+        return Ok(Vec::new());
+    }
+    let total_i64 = i64::try_from(file_size).unwrap_or(i64::MAX);
+    let mut query = FILE_ALLOCATED_RANGE_BUFFER {
+        FileOffset: 0,
+        Length: total_i64,
+    };
+    let mut out_buf = vec![FILE_ALLOCATED_RANGE_BUFFER::default(); 256];
+    let mut ranges = Vec::new();
+
+    loop {
+        let mut bytes_returned: u32 = 0;
+        // SAFETY: `handle.raw()` est valide; `query` et `out_buf` respectent le contrat `FSCTL_QUERY_ALLOCATED_RANGES`.
+        let res = unsafe {
+            DeviceIoControl(
+                handle.raw(),
+                FSCTL_QUERY_ALLOCATED_RANGES,
+                Some((&query as *const FILE_ALLOCATED_RANGE_BUFFER).cast::<c_void>()),
+                size_of::<FILE_ALLOCATED_RANGE_BUFFER>() as u32,
+                Some(out_buf.as_mut_ptr().cast::<c_void>()),
+                (out_buf.len() * size_of::<FILE_ALLOCATED_RANGE_BUFFER>()) as u32,
+                Some(&mut bytes_returned),
+                None,
+            )
+        };
+
+        let count = (bytes_returned as usize) / size_of::<FILE_ALLOCATED_RANGE_BUFFER>();
+        ranges.extend_from_slice(&out_buf[..count]);
+
+        match res {
+            Ok(()) => break,
+            Err(err) if WIN32_ERROR::from_error(&err) == Some(ERROR_MORE_DATA) => {
+                let Some(last) = out_buf[..count].last() else {
+                    break;
+                };
+                let next_offset = last.FileOffset.saturating_add(last.Length);
+                if next_offset >= total_i64 {
+                    break;
+                }
+                query.FileOffset = next_offset;
+                query.Length = total_i64 - next_offset;
+            }
+            Err(err) => {
+                return Err(
+                    WinError::from_windows("DeviceIoControl(FSCTL_QUERY_ALLOCATED_RANGES)", err)
+                        .into(),
+                );
+            }
+        }
+    }
+
+    Ok(ranges)
+}
+
+fn set_file_pointer(handle: &OwnedHandle, offset: u64) -> CopyResult<()> {
+    let dist = i64::try_from(offset).unwrap_or(i64::MAX);
+    // SAFETY: `handle.raw()` est un handle de fichier synchrone valide.
+    unsafe { SetFilePointerEx(handle.raw(), dist, None, FILE_BEGIN) }
+        .map_err(|e| WinError::from_windows("SetFilePointerEx", e))?;
+    Ok(())
+}
+
+fn open_src_sync(src_ext: &Path) -> CopyResult<OwnedHandle> {
+    let src_wide = to_wide_null(src_ext);
+    // SAFETY: `src_wide` est UTF-16 NUL-terminé; ouverture en lecture partagée.
+    let raw = unsafe {
+        CreateFileW(
+            PCWSTR(src_wide.as_ptr()),
+            GENERIC_READ.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_SEQUENTIAL_SCAN,
+            HANDLE::default(),
+        )
+    }
+    .map_err(|e| WinError::from_windows("CreateFileW(src sync)", e))?;
+    // SAFETY: `raw` vient d'être retourné par `CreateFileW`.
+    Ok(unsafe { OwnedHandle::from_raw(raw, "CreateFileW(src sync)")? })
+}
+
+fn is_fsctl_fallback_error(err: &windows::core::Error) -> bool {
+    matches!(
+        WIN32_ERROR::from_error(err),
+        Some(
+            ERROR_NOT_SUPPORTED
+                | ERROR_INVALID_FUNCTION
+                | ERROR_INVALID_PARAMETER
+                | ERROR_NOT_SAME_DEVICE
+                | ERROR_BLOCK_TOO_MANY_REFERENCES
+        )
+    )
+}
+
+fn try_copy_file_sparse_known_meta(
+    entry: &WorkEntry,
+    existing_src: Option<OwnedHandle>,
+    verify_blake3: bool,
+) -> CopyResult<Option<(u64, u64)>> {
+    let file_size = entry.meta.size;
+    if file_size == 0 {
+        return Ok(None);
+    }
+
+    let src_handle = match existing_src {
+        Some(h) => h,
+        None => open_src_sync(&entry.src)?,
+    };
+
+    let ranges = match query_allocated_ranges(&src_handle, file_size) {
+        Ok(r) => r,
+        Err(_) => return Ok(None),
+    };
+
+    let tmp_ext = temp_path_for(&entry.dst);
+    let tmp_wide = to_wide_null(&tmp_ext);
+    let dst_wide = to_wide_null(&entry.dst);
+    let tmp_handle = open_tmp_handle(&tmp_wide, FILE_FLAG_SEQUENTIAL_SCAN)?;
+
+    if set_file_sparse(&tmp_handle).is_err() {
+        drop(tmp_handle);
+        let _ = fs::remove_file(&tmp_ext);
+        return Ok(None);
+    }
+
+    if let Err(err) = set_end_of_file(&tmp_handle, file_size) {
+        drop(tmp_handle);
+        let _ = fs::remove_file(&tmp_ext);
+        return Err(err);
+    }
+
+    let copy_res = SCRATCH_BUF.with(|cell| -> CopyResult<u64> {
+        let mut buf = cell.borrow_mut();
+        if buf.len() < SYNC_READ_CHUNK_BYTES {
+            buf.resize(SYNC_READ_CHUNK_BYTES, 0);
+        }
+        let mut copied_allocated: u64 = 0;
+
+        for range in &ranges {
+            if range.FileOffset < 0 || range.Length <= 0 {
+                continue;
+            }
+            let start = (range.FileOffset as u64).min(file_size);
+            let end = start.saturating_add(range.Length as u64).min(file_size);
+            if end <= start {
+                continue;
+            }
+
+            set_file_pointer(&src_handle, start)?;
+            set_file_pointer(&tmp_handle, start)?;
+
+            let mut remaining = end - start;
+            while remaining > 0 {
+                let to_read = remaining.min(SYNC_READ_CHUNK_BYTES as u64) as usize;
+                let n = read_exact_sync(&src_handle, &mut buf[..to_read])?;
+                if n == 0 {
+                    break;
+                }
+                write_all_sync(&tmp_handle, &buf[..n])?;
+                copied_allocated = copied_allocated.saturating_add(n as u64);
+                remaining = remaining.saturating_sub(n as u64);
+            }
+        }
+        Ok(copied_allocated)
+    });
+
+    drop(src_handle);
+    let allocated_copied = match copy_res {
+        Ok(v) => v,
+        Err(err) => {
+            drop(tmp_handle);
+            let _ = fs::remove_file(&tmp_ext);
+            return Err(err);
+        }
+    };
+
+    commit_tmp_to_dst(
+        tmp_handle,
+        &tmp_ext,
+        &tmp_wide,
+        &entry.dst,
+        &dst_wide,
+        &entry.meta,
+    )?;
+
+    if verify_blake3 {
+        verify_dst_hash(&entry.src, &entry.dst, None)?;
+    }
+
+    let skipped_holes = file_size.saturating_sub(allocated_copied);
+    Ok(Some((allocated_copied, skipped_holes)))
+}
+
+fn try_clone_refs_extents_known_meta(
+    entry: &WorkEntry,
+    dst_caps: VolumeCapabilities,
+    verify_blake3: bool,
+) -> CopyResult<Option<u64>> {
+    if !dst_caps.supports_block_refcounting || !same_volume(&entry.src, &entry.dst) {
+        return Ok(None);
+    }
+
+    let file_size = entry.meta.size;
+    let src_handle = open_src_sync(&entry.src)?;
+    let tmp_ext = temp_path_for(&entry.dst);
+    let tmp_wide = to_wide_null(&tmp_ext);
+    let dst_wide = to_wide_null(&entry.dst);
+    let tmp_handle = open_tmp_handle(&tmp_wide, FILE_FLAG_SEQUENTIAL_SCAN)?;
+
+    if (entry.meta.attrs & FILE_ATTRIBUTE_SPARSE_FILE.0) != 0 && set_file_sparse(&tmp_handle).is_err()
+    {
+        drop(tmp_handle);
+        let _ = fs::remove_file(&tmp_ext);
+        return Ok(None);
+    }
+
+    if file_size > 0 {
+        if let Err(err) = set_end_of_file(&tmp_handle, file_size) {
+            drop(tmp_handle);
+            let _ = fs::remove_file(&tmp_ext);
+            return Err(err);
+        }
+    }
+
+    let cluster = dst_caps.cluster_size.max(SECTOR_ALIGNMENT as u64);
+    let aligned_len = (file_size / cluster) * cluster;
+    let max_chunk = ((1024 * 1024 * 1024) / cluster).max(1) * cluster;
+
+    let mut offset: u64 = 0;
+    while offset < aligned_len {
+        let chunk = (aligned_len - offset).min(max_chunk);
+        let dup = DUPLICATE_EXTENTS_DATA {
+            FileHandle: src_handle.raw(),
+            SourceFileOffset: offset as i64,
+            TargetFileOffset: offset as i64,
+            ByteCount: chunk as i64,
+        };
+        let mut returned: u32 = 0;
+        // SAFETY: `src_handle` et `tmp_handle` sont des handles valides sur le même volume; `dup` a le layout `DUPLICATE_EXTENTS_DATA`.
+        let res = unsafe {
+            DeviceIoControl(
+                tmp_handle.raw(),
+                FSCTL_DUPLICATE_EXTENTS_TO_FILE,
+                Some((&dup as *const DUPLICATE_EXTENTS_DATA).cast::<c_void>()),
+                size_of::<DUPLICATE_EXTENTS_DATA>() as u32,
+                None,
+                0,
+                Some(&mut returned),
+                None,
+            )
+        };
+
+        if let Err(err) = res {
+            drop(tmp_handle);
+            let _ = fs::remove_file(&tmp_ext);
+            if is_fsctl_fallback_error(&err) || offset == 0 {
+                return Ok(None);
+            }
+            return Err(WinError::from_windows("DeviceIoControl(FSCTL_DUPLICATE_EXTENTS_TO_FILE)", err).into());
+        }
+        offset = offset.saturating_add(chunk);
+    }
+
+    if file_size > aligned_len {
+        let tail_len = (file_size - aligned_len) as usize;
+        let tail_res = SCRATCH_BUF.with(|cell| -> CopyResult<()> {
+            let mut buf = cell.borrow_mut();
+            if buf.len() < tail_len {
+                buf.resize(tail_len, 0);
+            }
+            set_file_pointer(&src_handle, aligned_len)?;
+            set_file_pointer(&tmp_handle, aligned_len)?;
+            let n = read_exact_sync(&src_handle, &mut buf[..tail_len])?;
+            if n > 0 {
+                write_all_sync(&tmp_handle, &buf[..n])?;
+            }
+            Ok(())
+        });
+        if let Err(err) = tail_res {
+            drop(tmp_handle);
+            let _ = fs::remove_file(&tmp_ext);
+            return Err(err);
+        }
+    }
+
+    drop(src_handle);
+    commit_tmp_to_dst(
+        tmp_handle,
+        &tmp_ext,
+        &tmp_wide,
+        &entry.dst,
+        &dst_wide,
+        &entry.meta,
+    )?;
+
+    if verify_blake3 {
+        verify_dst_hash(&entry.src, &entry.dst, None)?;
+    }
+
+    Ok(Some(file_size))
+}
+
+pub fn try_clone_refs_extents(
+    src: &Path,
+    dst: &Path,
+    verify_blake3: bool,
+) -> CopyResult<Option<u64>> {
+    let src_ext = to_extended_path(src)?;
+    let dst_ext = to_extended_path(dst)?;
+    if let Some(parent) = dst_ext.parent() {
+        ensure_dir_fast(parent)?;
+    }
+    let dst_caps = query_volume_capabilities(&dst_ext);
+    if !dst_caps.supports_block_refcounting || !same_volume(&src_ext, &dst_ext) {
+        return Ok(None);
+    }
+    let src_handle = open_src_sync(&src_ext)?;
+    let meta = probe_handle_meta(&src_handle)?;
+    drop(src_handle);
+
+    let entry = WorkEntry {
+        src: src_ext,
+        dst: dst_ext,
+        meta,
+    };
+    try_clone_refs_extents_known_meta(&entry, dst_caps, verify_blake3)
+}
+
 pub fn copy_path(src: &Path, dst: &Path, cfg: &CopyConfig) -> CopyResult<CopyReport> {
+    let opts = CopyOptions::from(cfg);
+    copy_path_with_options(src, dst, &opts)
+}
+
+pub fn copy_path_with_options(
+    src: &Path,
+    dst: &Path,
+    opts: &CopyOptions,
+) -> CopyResult<CopyReport> {
+    let cfg = &opts.base;
     let start = Instant::now();
     let src_profile = detect_storage_profile(src);
     let profile = detect_storage_profile(dst);
@@ -2715,6 +3257,9 @@ pub fn copy_path(src: &Path, dst: &Path, cfg: &CopyConfig) -> CopyResult<CopyRep
     })?;
 
     let is_same_disk = detect_disk_topology(&src_ext, &dst_ext).is_same_physical_disk();
+    let dst_caps = query_volume_capabilities(&dst_ext);
+    let try_refs = opts.clone_refs && dst_caps.supports_block_refcounting && same_volume(&src_ext, &dst_ext);
+    let allow_sparse = opts.sparse && dst_caps.supports_sparse;
     let prefer_ioring = (cfg.use_ioring || profile.ioring_available) && ioring_available_for_write();
     let sync_opts = SyncCheckOptions {
         verify_blake3: cfg.verify_sync_hash,
@@ -2725,6 +3270,10 @@ pub fn copy_path(src: &Path, dst: &Path, cfg: &CopyConfig) -> CopyResult<CopyRep
     let files_skipped = AtomicU64::new(0);
     let bytes_copied = AtomicU64::new(0);
     let no_buffering_files = AtomicU64::new(0);
+    let sparse_files_copied = AtomicU64::new(0);
+    let sparse_holes_skipped_bytes = AtomicU64::new(0);
+    let refs_cloned_files = AtomicU64::new(0);
+    let refs_cloned_bytes = AtomicU64::new(0);
     let ioring_used = AtomicBool::new(false);
     let mut large_pages_used = false;
     let mut cross_disk_double_buffered = false;
@@ -2745,21 +3294,81 @@ pub fn copy_path(src: &Path, dst: &Path, cfg: &CopyConfig) -> CopyResult<CopyRep
         if cfg.sync && should_skip_sync(&src_ext, &dst_ext, sync_opts)? {
             files_skipped.store(1, Ordering::Relaxed);
         } else {
-            let (bytes, nb, used_ir) = copy_file_with_threshold_ex(
-                src,
-                dst,
-                queue_depth,
-                cfg.verify_blake3,
-                no_buffering_threshold,
-                prefer_ioring,
-            )?;
-            files_copied.store(1, Ordering::Relaxed);
-            bytes_copied.store(bytes, Ordering::Relaxed);
-            if nb {
-                no_buffering_files.store(1, Ordering::Relaxed);
+            if let Some(parent) = dst_ext.parent() {
+                ensure_dir_fast(parent)?;
             }
-            if used_ir {
-                ioring_used.store(true, Ordering::Relaxed);
+            let src_handle = open_src_sync(&src_ext)?;
+            let src_meta = probe_handle_meta(&src_handle)?;
+            let entry = WorkEntry {
+                src: src_ext,
+                dst: dst_ext,
+                meta: src_meta,
+            };
+
+            let mut handled = false;
+            if try_refs {
+                drop(src_handle);
+                if let Some(cloned_bytes) =
+                    try_clone_refs_extents_known_meta(&entry, dst_caps, cfg.verify_blake3)?
+                {
+                    files_copied.store(1, Ordering::Relaxed);
+                    bytes_copied.store(cloned_bytes, Ordering::Relaxed);
+                    refs_cloned_files.store(1, Ordering::Relaxed);
+                    refs_cloned_bytes.store(cloned_bytes, Ordering::Relaxed);
+                    handled = true;
+                }
+            } else if allow_sparse
+                && (entry.meta.attrs & FILE_ATTRIBUTE_SPARSE_FILE.0) != 0
+                && entry.meta.size > 0
+            {
+                if let Some((allocated_bytes, skipped_holes)) = try_copy_file_sparse_known_meta(
+                    &entry,
+                    Some(src_handle),
+                    cfg.verify_blake3,
+                )? {
+                    files_copied.store(1, Ordering::Relaxed);
+                    bytes_copied.store(allocated_bytes, Ordering::Relaxed);
+                    sparse_files_copied.store(1, Ordering::Relaxed);
+                    sparse_holes_skipped_bytes.store(skipped_holes, Ordering::Relaxed);
+                    handled = true;
+                }
+            } else {
+                drop(src_handle);
+            }
+
+            if !handled {
+                if allow_sparse
+                    && try_refs
+                    && (entry.meta.attrs & FILE_ATTRIBUTE_SPARSE_FILE.0) != 0
+                    && entry.meta.size > 0
+                {
+                    if let Some((allocated_bytes, skipped_holes)) =
+                        try_copy_file_sparse_known_meta(&entry, None, cfg.verify_blake3)?
+                    {
+                        files_copied.store(1, Ordering::Relaxed);
+                        bytes_copied.store(allocated_bytes, Ordering::Relaxed);
+                        sparse_files_copied.store(1, Ordering::Relaxed);
+                        sparse_holes_skipped_bytes.store(skipped_holes, Ordering::Relaxed);
+                        handled = true;
+                    }
+                }
+                if !handled {
+                    let (bytes, nb, used_ir) = copy_file_known_meta(
+                        &entry,
+                        queue_depth,
+                        cfg.verify_blake3,
+                        no_buffering_threshold,
+                        prefer_ioring,
+                    )?;
+                    files_copied.store(1, Ordering::Relaxed);
+                    bytes_copied.store(bytes, Ordering::Relaxed);
+                    if nb {
+                        no_buffering_files.store(1, Ordering::Relaxed);
+                    }
+                    if used_ir {
+                        ioring_used.store(true, Ordering::Relaxed);
+                    }
+                }
             }
         }
     } else if meta.is_dir() {
@@ -2796,6 +3405,42 @@ pub fn copy_path(src: &Path, dst: &Path, cfg: &CopyConfig) -> CopyResult<CopyRep
                         if cfg.sync && should_skip_sync(s, d, sync_opts)? {
                             files_skipped.fetch_add(1, Ordering::Relaxed);
                             return Ok(());
+                        }
+                        if try_refs {
+                            if let Some(cloned_bytes) =
+                                try_clone_refs_extents(s, d, cfg.verify_blake3)?
+                            {
+                                files_copied.fetch_add(1, Ordering::Relaxed);
+                                bytes_copied.fetch_add(cloned_bytes, Ordering::Relaxed);
+                                refs_cloned_files.fetch_add(1, Ordering::Relaxed);
+                                refs_cloned_bytes.fetch_add(cloned_bytes, Ordering::Relaxed);
+                                return Ok(());
+                            }
+                        }
+                        if allow_sparse {
+                            let src_h = open_src_sync(s)?;
+                            let fmeta = probe_handle_meta(&src_h)?;
+                            if (fmeta.attrs & FILE_ATTRIBUTE_SPARSE_FILE.0) != 0 && fmeta.size > 0 {
+                                let w = WorkEntry {
+                                    src: s.clone(),
+                                    dst: d.clone(),
+                                    meta: fmeta,
+                                };
+                                if let Some((allocated_bytes, skipped_holes)) =
+                                    try_copy_file_sparse_known_meta(
+                                        &w,
+                                        Some(src_h),
+                                        cfg.verify_blake3,
+                                    )?
+                                {
+                                    files_copied.fetch_add(1, Ordering::Relaxed);
+                                    bytes_copied.fetch_add(allocated_bytes, Ordering::Relaxed);
+                                    sparse_files_copied.fetch_add(1, Ordering::Relaxed);
+                                    sparse_holes_skipped_bytes
+                                        .fetch_add(skipped_holes, Ordering::Relaxed);
+                                    return Ok(());
+                                }
+                            }
                         }
                         let (bytes, nb, used_ir) = copy_file_with_threshold_ex(
                             s,
@@ -2843,14 +3488,87 @@ pub fn copy_path(src: &Path, dst: &Path, cfg: &CopyConfig) -> CopyResult<CopyRep
                 entries
             };
 
+            let entries = if try_refs && !entries.is_empty() {
+                pool.install(|| -> CopyResult<Vec<WorkEntry>> {
+                    entries
+                        .into_par_iter()
+                        .filter_map(|entry| {
+                            match try_clone_refs_extents_known_meta(
+                                &entry,
+                                dst_caps,
+                                cfg.verify_blake3,
+                            ) {
+                                Ok(Some(cloned_bytes)) => {
+                                    files_copied.fetch_add(1, Ordering::Relaxed);
+                                    bytes_copied.fetch_add(cloned_bytes, Ordering::Relaxed);
+                                    refs_cloned_files.fetch_add(1, Ordering::Relaxed);
+                                    refs_cloned_bytes.fetch_add(cloned_bytes, Ordering::Relaxed);
+                                    None
+                                }
+                                Ok(None) => Some(Ok(entry)),
+                                Err(err) => Some(Err(err)),
+                            }
+                        })
+                        .collect()
+                })?
+            } else {
+                entries
+            };
+
+            let mut sparse_items: Vec<WorkEntry> = Vec::new();
             let mut buffered_items: Vec<WorkEntry> = Vec::new();
             let mut large_nb_items: Vec<WorkEntry> = Vec::new();
             for entry in entries {
-                if entry.meta.size >= no_buffering_threshold && entry.meta.size > 0 {
+                if allow_sparse
+                    && (entry.meta.attrs & FILE_ATTRIBUTE_SPARSE_FILE.0) != 0
+                    && entry.meta.size > 0
+                {
+                    sparse_items.push(entry);
+                } else if entry.meta.size >= no_buffering_threshold && entry.meta.size > 0 {
                     large_nb_items.push(entry);
                 } else {
                     buffered_items.push(entry);
                 }
+            }
+
+            if !sparse_items.is_empty() {
+                let per_file_qd = if sparse_items.len() > workers {
+                    (queue_depth / workers).clamp(4, 16)
+                } else {
+                    queue_depth
+                };
+                pool.install(|| -> CopyResult<()> {
+                    sparse_items
+                        .par_iter()
+                        .try_for_each(|entry| -> CopyResult<()> {
+                            if let Some((allocated_bytes, skipped_holes)) =
+                                try_copy_file_sparse_known_meta(entry, None, cfg.verify_blake3)?
+                            {
+                                files_copied.fetch_add(1, Ordering::Relaxed);
+                                bytes_copied.fetch_add(allocated_bytes, Ordering::Relaxed);
+                                sparse_files_copied.fetch_add(1, Ordering::Relaxed);
+                                sparse_holes_skipped_bytes
+                                    .fetch_add(skipped_holes, Ordering::Relaxed);
+                            } else {
+                                let (bytes, nb, used_ir) = copy_file_known_meta(
+                                    entry,
+                                    per_file_qd,
+                                    cfg.verify_blake3,
+                                    no_buffering_threshold,
+                                    prefer_ioring,
+                                )?;
+                                files_copied.fetch_add(1, Ordering::Relaxed);
+                                bytes_copied.fetch_add(bytes, Ordering::Relaxed);
+                                if nb {
+                                    no_buffering_files.fetch_add(1, Ordering::Relaxed);
+                                }
+                                if used_ir {
+                                    ioring_used.store(true, Ordering::Relaxed);
+                                }
+                            }
+                            Ok(())
+                        })
+                })?;
             }
 
             let is_seek_sensitive = matches!(profile.kind, StorageKind::Hdd | StorageKind::Unknown)
@@ -2983,12 +3701,25 @@ pub fn copy_path(src: &Path, dst: &Path, cfg: &CopyConfig) -> CopyResult<CopyRep
     };
 
     let used_ioring = ioring_used.load(Ordering::Relaxed);
-    let engine = match (used_ioring, cross_disk_double_buffered, profile.ioring_available) {
-        (true, true, _) => "ioring+cross-disk-double-buffer".to_string(),
-        (true, false, _) => "ioring-batched".to_string(),
-        (false, true, _) => "iocp+cross-disk-double-buffer".to_string(),
-        (false, false, true) => "iocp-overlapped (ioring-detected)".to_string(),
-        (false, false, false) => "iocp-overlapped (win10)".to_string(),
+    let total_sparse_files = sparse_files_copied.load(Ordering::Relaxed);
+    let total_sparse_holes = sparse_holes_skipped_bytes.load(Ordering::Relaxed);
+    let total_refs_files = refs_cloned_files.load(Ordering::Relaxed);
+    let total_refs_bytes = refs_cloned_bytes.load(Ordering::Relaxed);
+
+    let engine = if total_refs_files > 0 && total_sparse_files > 0 {
+        "refs-clone+sparse".to_string()
+    } else if total_refs_files > 0 {
+        "refs-block-clone".to_string()
+    } else if total_sparse_files > 0 && total_files == total_sparse_files {
+        "sparse-range-copy".to_string()
+    } else {
+        match (used_ioring, cross_disk_double_buffered, profile.ioring_available) {
+            (true, true, _) => "ioring+cross-disk-double-buffer".to_string(),
+            (true, false, _) => "ioring-batched".to_string(),
+            (false, true, _) => "iocp+cross-disk-double-buffer".to_string(),
+            (false, false, true) => "iocp-overlapped (ioring-detected)".to_string(),
+            (false, false, false) => "iocp-overlapped (win10)".to_string(),
+        }
     };
 
     Ok(CopyReport {
@@ -3004,6 +3735,10 @@ pub fn copy_path(src: &Path, dst: &Path, cfg: &CopyConfig) -> CopyResult<CopyRep
         same_physical_disk: is_same_disk,
         large_pages_used,
         ioring_used: used_ioring,
+        sparse_files_copied: total_sparse_files,
+        sparse_holes_skipped_bytes: total_sparse_holes,
+        refs_cloned_files: total_refs_files,
+        refs_cloned_bytes: total_refs_bytes,
         elapsed_ms: elapsed_secs * 1000.0,
         throughput_mib_s,
         files_per_sec,
@@ -3577,5 +4312,227 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    fn create_test_sparse_file(path: &Path, logical_size: u64, hole_offset: u64, hole_len: u64) {
+        let ext = to_extended_path(path).unwrap();
+        let wide = to_wide_null(&ext);
+        // SAFETY: `wide` est UTF-16 NUL-terminé; création d'un fichier temporaire de test en écriture.
+        let raw = unsafe {
+            CreateFileW(
+                PCWSTR(wide.as_ptr()),
+                GENERIC_READ.0 | GENERIC_WRITE.0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                None,
+                CREATE_ALWAYS,
+                FILE_ATTRIBUTE_NORMAL,
+                HANDLE::default(),
+            )
+        }
+        .expect("CreateFileW sparse test file");
+        // SAFETY: `raw` vient d'être retourné par `CreateFileW`.
+        let handle = unsafe { OwnedHandle::from_raw(raw, "CreateFileW(sparse test)") }.unwrap();
+
+        set_file_sparse(&handle).expect("FSCTL_SET_SPARSE must succeed on NTFS temp volume");
+        set_end_of_file(&handle, logical_size).expect("set_end_of_file sparse test");
+
+        // Données connues avant et après le trou creux.
+        let head_pattern: Vec<u8> = (0..128 * 1024usize)
+            .map(|i| ((i.wrapping_mul(19) ^ (i >> 4)) & 0xFF) as u8)
+            .collect();
+        set_file_pointer(&handle, 0).unwrap();
+        write_all_sync(&handle, &head_pattern).unwrap();
+
+        let tail_offset = hole_offset + hole_len;
+        let tail_len = logical_size.saturating_sub(tail_offset) as usize;
+        let tail_pattern: Vec<u8> = (0..tail_len)
+            .map(|i| ((i.wrapping_mul(43) ^ (i >> 6)) & 0xFF) as u8)
+            .collect();
+        set_file_pointer(&handle, tail_offset).unwrap();
+        write_all_sync(&handle, &tail_pattern).unwrap();
+
+        set_file_zero_data(&handle, hole_offset, hole_len)
+            .expect("FSCTL_SET_ZERO_DATA must punch sparse hole");
+    }
+
+    #[test]
+    fn sparse_copy_preserves_holes_and_blake3_hash() {
+        let root = make_temp_dir("sparse_single");
+        let caps = query_volume_capabilities(&root);
+        if !caps.supports_sparse {
+            let _ = fs::remove_dir_all(&root);
+            return;
+        }
+
+        let src = root.join("sparse_8mib.bin");
+        let dst = root.join("sparse_8mib_copy.bin");
+        let logical_size: u64 = 8 * 1024 * 1024;
+        let hole_offset: u64 = 1024 * 1024;
+        let hole_len: u64 = 6 * 1024 * 1024;
+        create_test_sparse_file(&src, logical_size, hole_offset, hole_len);
+
+        let opts = CopyOptions {
+            base: CopyConfig {
+                verify_blake3: true,
+                workers: Some(2),
+                queue_depth: Some(4),
+                ..Default::default()
+            },
+            sparse: true,
+            clone_refs: false,
+        };
+        let report = copy_path_with_options(&src, &dst, &opts).expect("sparse copy must succeed");
+        assert_eq!(report.files_copied, 1);
+        assert_eq!(report.sparse_files_copied, 1);
+        assert!(
+            report.sparse_holes_skipped_bytes >= 5 * 1024 * 1024,
+            "expected multi-MiB hole skipped, got {}",
+            report.sparse_holes_skipped_bytes
+        );
+        assert_eq!(fs::metadata(&dst).unwrap().len(), logical_size);
+        assert_eq!(
+            hash_file_blake3(&src).unwrap(),
+            hash_file_blake3(&dst).unwrap()
+        );
+
+        let dst_ext = to_extended_path(&dst).unwrap();
+        let dst_h = open_src_sync(&dst_ext).unwrap();
+        let dst_meta = probe_handle_meta(&dst_h).unwrap();
+        assert_ne!(
+            dst_meta.attrs & FILE_ATTRIBUTE_SPARSE_FILE.0,
+            0,
+            "destination file must retain FILE_ATTRIBUTE_SPARSE_FILE"
+        );
+        let dst_ranges = query_allocated_ranges(&dst_h, logical_size).unwrap();
+        let dst_alloc_bytes: u64 = dst_ranges
+            .iter()
+            .filter_map(|r| u64::try_from(r.Length).ok())
+            .sum();
+        assert!(
+            dst_alloc_bytes < logical_size,
+            "destination allocated bytes ({dst_alloc_bytes}) must be < logical size ({logical_size})"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sparse_directory_tree_copies_sparse_and_regular_files() {
+        let root = make_temp_dir("sparse_tree");
+        let caps = query_volume_capabilities(&root);
+        if !caps.supports_sparse {
+            let _ = fs::remove_dir_all(&root);
+            return;
+        }
+
+        let src_dir = root.join("src");
+        let dst_dir = root.join("dst");
+        fs::create_dir_all(&src_dir).unwrap();
+
+        let logical_size: u64 = 8 * 1024 * 1024;
+        create_test_sparse_file(
+            &src_dir.join("vm_disk.raw"),
+            logical_size,
+            1024 * 1024,
+            6 * 1024 * 1024,
+        );
+        let regular_data: Vec<u8> = (0..65_537usize).map(|i| (i & 0xFF) as u8).collect();
+        fs::write(src_dir.join("regular.bin"), &regular_data).unwrap();
+
+        let opts = CopyOptions {
+            base: CopyConfig {
+                verify_blake3: true,
+                workers: Some(2),
+                queue_depth: Some(4),
+                ..Default::default()
+            },
+            sparse: true,
+            clone_refs: false,
+        };
+        let report =
+            copy_path_with_options(&src_dir, &dst_dir, &opts).expect("sparse dir copy succeeds");
+        assert_eq!(report.files_copied, 2);
+        assert_eq!(report.sparse_files_copied, 1);
+        assert!(report.sparse_holes_skipped_bytes >= 5 * 1024 * 1024);
+        assert_eq!(
+            hash_file_blake3(&src_dir.join("vm_disk.raw")).unwrap(),
+            hash_file_blake3(&dst_dir.join("vm_disk.raw")).unwrap()
+        );
+        assert_eq!(
+            hash_file_blake3(&src_dir.join("regular.bin")).unwrap(),
+            hash_file_blake3(&dst_dir.join("regular.bin")).unwrap()
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn refs_block_clone_falls_back_gracefully_on_ntfs() {
+        let root = make_temp_dir("refs_fallback");
+        let src = root.join("source.bin");
+        let dst_direct = root.join("direct_clone.bin");
+        let dst_copy = root.join("copy_fallback.bin");
+
+        let payload: Vec<u8> = (0..128 * 1024usize)
+            .map(|i| ((i.wrapping_mul(37) ^ (i >> 3)) & 0xFF) as u8)
+            .collect();
+        fs::write(&src, &payload).unwrap();
+
+        let caps = query_volume_capabilities(&root);
+        let direct_res = try_clone_refs_extents(&src, &dst_direct, true)
+            .expect("try_clone_refs_extents must not error on NTFS fallback");
+        if !caps.supports_block_refcounting {
+            assert_eq!(direct_res, None);
+            assert!(!dst_direct.exists());
+        } else {
+            assert_eq!(direct_res, Some(payload.len() as u64));
+            assert_eq!(
+                hash_file_blake3(&src).unwrap(),
+                hash_file_blake3(&dst_direct).unwrap()
+            );
+        }
+
+        let opts = CopyOptions {
+            base: CopyConfig {
+                verify_blake3: true,
+                workers: Some(2),
+                queue_depth: Some(4),
+                ..Default::default()
+            },
+            sparse: true,
+            clone_refs: true,
+        };
+        let report =
+            copy_path_with_options(&src, &dst_copy, &opts).expect("copy with clone_refs succeeds");
+        assert_eq!(report.files_copied, 1);
+        assert_eq!(report.bytes_copied, payload.len() as u64);
+        assert_eq!(
+            hash_file_blake3(&src).unwrap(),
+            hash_file_blake3(&dst_copy).unwrap()
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn copy_options_from_copy_config_preserves_defaults() {
+        let cfg = CopyConfig {
+            verify_blake3: true,
+            workers: Some(4),
+            queue_depth: Some(8),
+            sync: true,
+            verify_sync_hash: true,
+            mtime_tolerance_100ns: 10,
+            use_ioring: false,
+        };
+        let opts = CopyOptions::from(&cfg);
+        assert!(opts.base.verify_blake3);
+        assert_eq!(opts.base.workers, Some(4));
+        assert_eq!(opts.base.queue_depth, Some(8));
+        assert!(opts.base.sync);
+        assert!(opts.base.verify_sync_hash);
+        assert_eq!(opts.base.mtime_tolerance_100ns, 10);
+        assert!(!opts.sparse);
+        assert!(!opts.clone_refs);
     }
 }

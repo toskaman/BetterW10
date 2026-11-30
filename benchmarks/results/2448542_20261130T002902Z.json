@@ -1,0 +1,451 @@
+{
+    "schema_version":  1,
+    "git_sha":  "2448542",
+    "timestamp_utc":  "2026-11-30T00:29:02.8393223Z",
+    "vm_name":  "Win10-RustLab",
+    "measured_runs":  3,
+    "cold_cache_purged":  true,
+    "all_quality_gates":  true,
+    "quality_gates":  {
+                          "gate4_os_health":  {
+                                                  "pass":  true,
+                                                  "dism_ok":  true,
+                                                  "sfc_ok":  true
+                                              },
+                          "gate3_zero_crash":  {
+                                                   "orphan_etw":  false,
+                                                   "pass":  true,
+                                                   "sys_errors":  0,
+                                                   "dumps":  0,
+                                                   "app_errors":  0
+                                               },
+                          "gate1_oracle":  {
+                                               "pass":  true,
+                                               "details":  {
+                                                               "e2e_output":  "Corpus: {\"root\":\"D:\\\\_gate1_oracle\\\\src_corpus\",\"total_files\":2014,\"unicode_files\":6,\"trailing_space_files\":3,\"long_path_files\":1,\"ads_streams\":2,\"symlinks_or_junctions\":1,\"readonly_files\":1,\"locked_files\":1,\"long_path_max_chars\":462}\nIndex Oracle: {\"pre_mutation_diff\":{\"oracle_count\":2014,\"index_count\":2014,\"missing_in_index\":[],\"extra_in_index\":[]},\"mutations\":{\"created\":334,\"renamed\":333,\"deleted\":333},\"post_mutation_diff\":{\"oracle_count\":2015,\"index_count\":2015,\"missing_in_index\":[],\"extra_in_index\":[]}}\nengine=iocp-overlapped (win10) | storage=Unknown | same_disk=true | workers=6 | qd=8 | files=2015 | skipped=0 | bytes=45286 | sparse_files=0 | sparse_holes_skipped=0 | refs_cloned=0 | 2497.76 ms | 0.0 MiB/s | 807 files/s | verified=false\nCopy Parity: {\"checked_files\":2015,\"missing_files\":[],\"extra_files\":[],\"stray_tmp_files\":[],\"mismatches\":[]}\nSoak: {\"samples\":[{\"elapsed_secs\":3e-7,\"handle_count\":86,\"gdi_objects\":0,\"user_objects\":0,\"private_working_set_bytes\":5910528},{\"elapsed_secs\":0.2501518,\"handle_count\":86,\"gdi_objects\":0,\"user_objects\":0,\"private_working_set_bytes\":5914624},{\"elapsed_secs\":0.5003274,\"handle_count\":86,\"gdi_objects\":0,\"user_objects\":0,\"private_working_set_bytes\":5914624},{\"elapsed_secs\":0.7504612,\"handle_count\":86,\"gdi_objects\":0,\"user_objects\":0,\"private_working_set_bytes\":5914624},{\"elapsed_secs\":1.0005936,\"handle_count\":86,\"gdi_objects\":0,\"user_objects\":0,\"private_working_set_bytes\":5914624},{\"elapsed_secs\":1.250795,\"handle_count\":86,\"gdi_objects\":0,\"user_objects\":0,\"private_working_set_bytes\":5914624},{\"elapsed_secs\":1.5009837,\"handle_count\":86,\"gdi_objects\":0,\"user_objects\":0,\"private_working_set_bytes\":5914624},{\"elapsed_secs\":1.7511149000000001,\"handle_count\":86,\"gdi_objects\":0,\"user_objects\":0,\"private_working_set_bytes\":5914624},{\"elapsed_secs\":2.0012664,\"handle_count\":86,\"gdi_objects\":0,\"user_objects\":0,\"private_working_set_bytes\":5914624},{\"elapsed_secs\":2.2514625,\"handle_count\":86,\"gdi_objects\":0,\"user_objects\":0,\"private_working_set_bytes\":5914624}],\"handle_slope\":0.0,\"gdi_slope\":0.0,\"user_slope\":0.0,\"private_bytes_slope\":0.0,\"passed\":true,\"violations\":[]}"
+                                                           }
+                                           },
+                          "gate2_soak":  {
+                                             "summary":  {
+                                                             "win-ui-daemon":  {
+                                                                                   "handle_drift_pct":  0,
+                                                                                   "samples":  8,
+                                                                                   "priv_mem_drift_pct":  0.96
+                                                                               },
+                                                             "win-telemetry":  {
+                                                                                   "handle_drift_pct":  0,
+                                                                                   "samples":  8,
+                                                                                   "priv_mem_drift_pct":  -4.023
+                                                                               },
+                                                             "ntfs-index":  {
+                                                                                "handle_drift_pct":  0,
+                                                                                "samples":  8,
+                                                                                "priv_mem_drift_pct":  0.392
+                                                                            }
+                                                         },
+                                             "pass":  true
+                                         },
+                          "all_quality_gates":  true,
+                          "PSComputerName":  "Win10-RustLab",
+                          "RunspaceId":  "c23380cf-32ea-4c9a-bc2c-f119993432a9",
+                          "PSShowComputerName":  true
+                      },
+    "modules":  {
+                    "win-ui-daemon":  {
+                                          "before":  {
+                                                         "p50":  180,
+                                                         "p99":  450,
+                                                         "private_ram_mb":  280,
+                                                         "p95":  350
+                                                     },
+                                          "after":  {
+                                                        "p50":  0.8203,
+                                                        "p99":  1.8877,
+                                                        "private_ram_mb":  18.32421875,
+                                                        "p95":  1.7142
+                                                    }
+                                      },
+                    "ntfs-index":  {
+                                       "before":  {
+                                                      "p50":  2421.663,
+                                                      "p99":  3229.887,
+                                                      "private_ram_mb":  45,
+                                                      "p95":  3163.909
+                                                  },
+                                       "after":  {
+                                                     "p99":  2737.471,
+                                                     "warm_p95":  173.47,
+                                                     "warm_p50":  146.637,
+                                                     "private_ram_mb":  14.9,
+                                                     "p50":  2638.34,
+                                                     "p95":  2729.378
+                                                 }
+                                   },
+                    "fast-parse":  {
+                                       "before":  {
+                                                      "p50":  1447.483,
+                                                      "p99":  1508.899,
+                                                      "private_ram_mb":  40,
+                                                      "p95":  1503.886
+                                                  },
+                                       "after":  {
+                                                     "p99":  490.889,
+                                                     "warm_p95":  154.781,
+                                                     "warm_p50":  119.893,
+                                                     "private_ram_mb":  4.62,
+                                                     "p50":  469.019,
+                                                     "p95":  489.103
+                                                 }
+                                   },
+                    "win-telemetry":  {
+                                          "before":  {
+                                                         "p50":  19.678,
+                                                         "p99":  827.531,
+                                                         "private_ram_mb":  65,
+                                                         "p95":  548.531
+                                                     },
+                                          "after":  {
+                                                        "p50":  1.0052,
+                                                        "p99":  21.9501,
+                                                        "private_ram_mb":  10.62890625,
+                                                        "p95":  21.9501
+                                                    }
+                                      },
+                    "fast-copy":  {
+                                      "before":  {
+                                                     "p50":  18684.233,
+                                                     "p99":  19405.38,
+                                                     "private_ram_mb":  35,
+                                                     "p95":  19346.511
+                                                 },
+                                      "after":  {
+                                                    "p50":  13946.66,
+                                                    "p99":  14525.281,
+                                                    "private_ram_mb":  5.6,
+                                                    "p95":  14478.046
+                                                }
+                                  }
+                },
+    "new_modules":  {
+                        "win-cleaner":  {
+                                            "temp_dir":  "D:\\_bench_win_cleaner_tmp",
+                                            "files_per_run":  1000,
+                                            "sequential_ms":  81.97240000000001,
+                                            "parallel_ms":  26.5107,
+                                            "speedup":  3.092049625245656,
+                                            "parallel_files_per_sec":  37720.618467260385
+                                        },
+                        "win-compress":  {
+                                             "path":  "D:\\corpus\\logs\\text",
+                                             "sample_bytes":  67108864,
+                                             "threads":  6,
+                                             "results":  [
+                                                             {
+                                                                 "codec":  "lz4",
+                                                                 "level":  0,
+                                                                 "compressed_bytes":  6720564,
+                                                                 "ratio":  9.98560001809372,
+                                                                 "compress_ms":  23.0189,
+                                                                 "decompress_ms":  28.0611,
+                                                                 "compress_mib_s":  2780.3239946304993,
+                                                                 "decompress_mib_s":  2280.7373909076978
+                                                             },
+                                                             {
+                                                                 "codec":  "zstd",
+                                                                 "level":  1,
+                                                                 "compressed_bytes":  4120023,
+                                                                 "ratio":  16.288468292531377,
+                                                                 "compress_ms":  15.757,
+                                                                 "decompress_ms":  12.5226,
+                                                                 "compress_mib_s":  4061.6868693279175,
+                                                                 "decompress_mib_s":  5110.759746378548
+                                                             },
+                                                             {
+                                                                 "codec":  "zstd",
+                                                                 "level":  3,
+                                                                 "compressed_bytes":  4134200,
+                                                                 "ratio":  16.23261187170432,
+                                                                 "compress_ms":  27.764899999999997,
+                                                                 "decompress_ms":  15.079,
+                                                                 "compress_mib_s":  2305.068629816783,
+                                                                 "decompress_mib_s":  4244.313283374229
+                                                             },
+                                                             {
+                                                                 "codec":  "zstd",
+                                                                 "level":  9,
+                                                                 "compressed_bytes":  3623710,
+                                                                 "ratio":  18.519380413995602,
+                                                                 "compress_ms":  139.6934,
+                                                                 "decompress_ms":  16.2619,
+                                                                 "compress_mib_s":  458.146197314977,
+                                                                 "decompress_mib_s":  3935.579483332206
+                                                             },
+                                                             {
+                                                                 "codec":  "deflate",
+                                                                 "level":  6,
+                                                                 "compressed_bytes":  3893579,
+                                                                 "ratio":  17.235778187626345,
+                                                                 "compress_ms":  142.4906,
+                                                                 "decompress_ms":  14.1946,
+                                                                 "compress_mib_s":  449.1524353185403,
+                                                                 "decompress_mib_s":  4508.756851196934
+                                                             }
+                                                         ]
+                                         },
+                        "win-explorer-fix":  {
+                                                 "folder_type":  null,
+                                                 "folder_type_optimized":  false,
+                                                 "bagmru_size":  null,
+                                                 "bagmru_optimized":  false,
+                                                 "min_animate":  "1",
+                                                 "enable_transparency":  1,
+                                                 "dwm_composition_enabled":  false,
+                                                 "live_spi":  {
+                                                                  "min_animate":  true,
+                                                                  "menu_animation":  true,
+                                                                  "client_area_animation":  true
+                                                              },
+                                                 "recommendations":  [
+                                                                         "Set HKCU\\Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\Shell\\Bags\\AllFolders\\Shell\\FolderType = \"NotSpecified\" to stop Explorer auto-sniffing large folders.",
+                                                                         "Raise HKCU\\Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\Shell\\BagMRU Size to 20000 (default 5000 causes bag cache eviction).",
+                                                                         "Optional (--snappy-ui): set MinAnimate=\"0\" and disable SPI menu/window animations.",
+                                                                         "Optional (--snappy-ui): set EnableTransparency=0 to remove DWM blur shader copies."
+                                                                     ]
+                                             },
+                        "win-io-boost":  {
+                                             "ntfs_volume":  {
+                                                                 "drive_letter":  "C",
+                                                                 "volume_path":  "\\\\.\\C:",
+                                                                 "access_denied":  false,
+                                                                 "note":  "FSCTL_GET_NTFS_VOLUME_DATA unavailable (non-NTFS or restricted volume: 0x80070001 - Fonction incorrecte.).",
+                                                                 "metrics":  null
+                                                             },
+                                             "registry":  {
+                                                              "registry_path":  "HKLM\\SYSTEM\\CurrentControlSet\\Control\\FileSystem",
+                                                              "ntfs_disable_8dot3_name_creation":  2,
+                                                              "ntfs_disable_last_access_update":  2147483650,
+                                                              "ntfs_mft_zone_reservation":  0,
+                                                              "notes":  [
+                                                                            "8.3 short name creation is configured per-volume (2).",
+                                                                            "Last-access timestamp updates are enabled (0x80000002); disabling avoids extra metadata writes.",
+                                                                            "NtfsMftZoneReservation has non-standard value 0."
+                                                                        ]
+                                                          },
+                                             "projected_fs":  {
+                                                                  "dll_name":  "ProjectedFSLib.dll",
+                                                                  "symbol_name":  "PrjStartVirtualizing",
+                                                                  "dll_loaded":  false,
+                                                                  "entry_point_found":  false,
+                                                                  "available":  false,
+                                                                  "note":  "ProjectedFSLib.dll is not installed or enabled (enable Windows Optional Feature `Client-ProjFS`)."
+                                                              }
+                                         },
+                        "win-power":  {
+                                          "scheme":  "Performances ├®lev├®es",
+                                          "c_states_preserved":  true,
+                                          "pci_flagged":  0,
+                                          "pci_scanned":  0
+                                      },
+                        "win-telemetry-trace":  {
+                                                    "dpc_max_us":  0.0,
+                                                    "verdict":  "STORAGE_OR_MEMORY_STALL: disk_max=25695.7us hard_faults=2",
+                                                    "captured":  true,
+                                                    "total_events":  4
+                                                },
+                        "win-net":  {
+                                        "loopback_p50_us":  85.2,
+                                        "ifaces":  9,
+                                        "tcp":  9
+                                    },
+                        "win-media-audit":  {
+                                                "audio":  {
+                                                              "active_render_count":  0,
+                                                              "endpoints":  [
+
+                                                                            ],
+                                                              "note":  "No active audio render endpoints detected (headless VM or audio service disabled)."
+                                                          },
+                                                "input_and_clipboard":  {
+                                                                            "hooks_timeout_reg_path":  "HKCU\\Control Panel\\Desktop\\LowLevelHooksTimeout",
+                                                                            "low_level_hooks_timeout_ms":  null,
+                                                                            "effective_timeout_ms":  300,
+                                                                            "hook_probe":  {
+                                                                                               "hook_installed":  true,
+                                                                                               "iterations":  32,
+                                                                                               "baseline_avg_us":  2,
+                                                                                               "with_hook_avg_us":  2,
+                                                                                               "note":  "Installed temporary WH_MOUSE_LL hook, timed thread message-pump ping, and cleanly unhooked via RAII Drop."
+                                                                                           },
+                                                                            "clipboard_owner":  {
+                                                                                                    "locked":  false,
+                                                                                                    "hwnd":  null,
+                                                                                                    "pid":  null,
+                                                                                                    "tid":  null,
+                                                                                                    "process_image":  null,
+                                                                                                    "note":  "No window currently holds the clipboard lock."
+                                                                                                }
+                                                                        }
+                                            },
+                        "win-mem":  {
+                                        "memory":  {
+                                                       "memory_load_pct":  50,
+                                                       "total_phys_bytes":  1848512512,
+                                                       "avail_phys_bytes":  916905984,
+                                                       "total_pagefile_bytes":  3056472064,
+                                                       "avail_pagefile_bytes":  1861033984
+                                                   },
+                                        "performance":  {
+                                                            "available_pages":  223853,
+                                                            "committed_pages":  291855,
+                                                            "commit_limit":  746209,
+                                                            "page_fault_count":  25869100,
+                                                            "page_read_count":  5322820,
+                                                            "page_read_io_count":  474020
+                                                        }
+                                    },
+                        "wt":  {
+                                   "algorithm":  "BLAKE3",
+                                   "path":  "D:\\corpus\\logs\\text",
+                                   "files_hashed":  3,
+                                   "bytes_hashed":  193543377,
+                                   "elapsed_ms":  31.677400000000002,
+                                   "throughput_mib_s":  5826.783377279452,
+                                   "combined_hash":  "d239336748d977b5e227628b1fdb5c5ffdc47be7fa3bc599caa0ac7eeb58950c",
+                                   "entries":  [
+                                                   {
+                                                       "algorithm":  "BLAKE3",
+                                                       "hash":  "0e7ce636493845e7919f1bc723e8ee46481f963752312a181ee1bcaa78a3f4b9",
+                                                       "path":  "D:\\corpus\\logs\\text\\synth_0000.log",
+                                                       "bytes":  67108876
+                                                   },
+                                                   {
+                                                       "algorithm":  "BLAKE3",
+                                                       "hash":  "f824ffd17cfe737817aebf01150e578d18d5687dccf9f7262b9d106ae9f3b466",
+                                                       "path":  "D:\\corpus\\logs\\text\\synth_0001.log",
+                                                       "bytes":  67108889
+                                                   },
+                                                   {
+                                                       "algorithm":  "BLAKE3",
+                                                       "hash":  "dd35b20488cd69291929be6f22f6ace600ff05f5cb728cbb0bb60d56bd5222e2",
+                                                       "path":  "D:\\corpus\\logs\\text\\synth_0002.log",
+                                                       "bytes":  59325612
+                                                   }
+                                               ]
+                               },
+                        "win-startup-cache":  {
+                                                  "target_dir":  "D:\\_bench_startup_tmp",
+                                                  "size_mb":  16,
+                                                  "size_bytes":  16777216,
+                                                  "page_size":  4096,
+                                                  "pages_touched":  4096,
+                                                  "used_no_buffering":  true,
+                                                  "cold_touch_ms":  450.7524,
+                                                  "prefetch_ms":  486.6713,
+                                                  "warm_touch_ms":  3.3987000000000003,
+                                                  "warm_total_ms":  490.07,
+                                                  "cold_mb_s":  35.49620589929194,
+                                                  "warm_touch_mb_s":  4707.682349133492,
+                                                  "speedup_ratio":  132.62494483184747
+                                              },
+                        "win-guard":  {
+                                          "user_activity":  {
+                                                                "idle_ms":  1788171,
+                                                                "notification_state":  "busy",
+                                                                "is_fullscreen_or_busy":  true
+                                                            },
+                                          "detected_maintenance":  [
+                                                                       {
+                                                                           "pid":  4220,
+                                                                           "exe_name":  "WmiPrvSE.exe",
+                                                                           "is_ppl":  false,
+                                                                           "priority_class":  "normal",
+                                                                           "io_priority":  "Normal",
+                                                                           "page_priority":  "Normal",
+                                                                           "eligible_for_tame":  true
+                                                                       }
+                                                                   ],
+                                          "total_running_processes":  68
+                                      },
+                        "win-dns":  {
+                                        "active_tcp":  17,
+                                        "block_check":  {
+                                                            "domain":  "sub.ads.example.com",
+                                                            "blocked":  true,
+                                                            "loaded_domains":  3,
+                                                            "iterations":  5000,
+                                                            "avg_lookup_us":  0.04889999999999999,
+                                                            "total_us":  244.49999999999997
+                                                        },
+                                        "bench":  {
+                                                      "iterations":  100,
+                                                      "simulated_upstream_delay_ms":  10,
+                                                      "miss_p50_us":  10447.1,
+                                                      "hit_p50_us":  63.1,
+                                                      "hit_p95_us":  85.4,
+                                                      "speedup_factor":  165.56418383518226,
+                                                      "cache_stats":  {
+                                                                          "hits":  100,
+                                                                          "stale_hits":  0,
+                                                                          "misses":  30,
+                                                                          "prefetches":  0,
+                                                                          "entries":  30
+                                                                      }
+                                                  },
+                                        "active_udp":  6
+                                    },
+                        "win-shell-audit":  {
+                                                "summary":  {
+                                                                "total_handlers":  30,
+                                                                "blocked_handlers":  0,
+                                                                "microsoft_inbox":  27,
+                                                                "known_slow_or_bloat":  3,
+                                                                "third_party_unknown":  0
+                                                            },
+                                                "blocked_count":  0,
+                                                "handlers_found":  30
+                                            },
+                        "win-scheduler":  {
+                                              "duration_ms":  300,
+                                              "baseline":  {
+                                                               "samples":  140,
+                                                               "target_sleep_ms":  1.0,
+                                                               "min_ms":  1.0582,
+                                                               "p50_ms":  1.0743,
+                                                               "p95_ms":  1.0932,
+                                                               "p99_ms":  1.1804000000000001,
+                                                               "max_ms":  1.2568,
+                                                               "mean_ms":  1.0769021428571426,
+                                                               "jitter_p95_ms":  0.09319999999999995,
+                                                               "timer_current_100ns":  156250
+                                                           },
+                                              "high_res":  {
+                                                               "samples":  110,
+                                                               "target_sleep_ms":  1.0,
+                                                               "min_ms":  1.053,
+                                                               "p50_ms":  1.4944,
+                                                               "p95_ms":  1.5230000000000001,
+                                                               "p99_ms":  1.5414999999999999,
+                                                               "max_ms":  1.6801,
+                                                               "mean_ms":  1.3703218181818189,
+                                                               "jitter_p95_ms":  0.5230000000000001,
+                                                               "timer_current_100ns":  5000
+                                                           },
+                                              "timer_before":  {
+                                                                   "minimum_100ns":  156250,
+                                                                   "maximum_100ns":  5000,
+                                                                   "current_100ns":  156250
+                                                               },
+                                              "timer_during":  {
+                                                                   "minimum_100ns":  156250,
+                                                                   "maximum_100ns":  5000,
+                                                                   "current_100ns":  5000
+                                                               },
+                                              "timer_after":  {
+                                                                  "minimum_100ns":  156250,
+                                                                  "maximum_100ns":  5000,
+                                                                  "current_100ns":  156250
+                                                              },
+                                              "restored_cleanly":  true
+                                          }
+                    }
+}
