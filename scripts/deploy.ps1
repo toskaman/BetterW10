@@ -432,7 +432,8 @@ if (-not [string]::IsNullOrWhiteSpace($SourceBinDir)) {
             "win-startup-cache.exe",
             "win-net.exe",
             "win-io-boost.exe",
-            "win-media-audit.exe"
+            "win-media-audit.exe",
+            "win-svc-opt.exe"
         )) {
             $srcFile = Join-Path $resolvedSource $binName
             if (Test-Path -LiteralPath $srcFile) {

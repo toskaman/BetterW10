@@ -21,6 +21,7 @@ members = [
     "crates/win-net",
     "crates/win-io-boost",
     "crates/win-media-audit",
+    "crates/win-svc-opt",
     "tests-e2e",
 ]
 

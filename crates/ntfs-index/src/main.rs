@@ -15,7 +15,9 @@ use ntfs_index::{
     send_pipe_request, wake_named_pipe_server, IndexResult, MultiVolumeIndex, PipeRequest,
     PipeResponse, PipeServer, DEFAULT_PIPE_NAME,
 };
-use win_safe::{collect_self_metrics, detect_runtime_capabilities};
+use win_safe::{
+    collect_self_metrics, detect_runtime_capabilities, trim_current_process_working_set,
+};
 use windows_service::define_windows_service;
 use windows_service::service::{
     ServiceControl, ServiceControlAccept, ServiceExitCode, ServiceState, ServiceStatus, ServiceType,
@@ -337,6 +339,7 @@ fn run_daemon(
     }
 
     let multi = Arc::new(multi);
+    let _ = trim_current_process_working_set();
     eprintln!("[ntfs-index] Listening on {pipe_name}");
     let server_res = PipeServer::new(&pipe_name).serve(Arc::clone(&multi), Arc::clone(&stop_flag));
 

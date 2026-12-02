@@ -1,10 +1,10 @@
 # BetterW10 (`win-turbo`)
 
-Modular Windows 10 native performance suite in Rust — **21-crate workspace** (`21` stripped native CLI/daemon binaries totaling `28.51 MB` under `[profile.release]` + shared Win32/NT RAII core + E2E differential oracle & automated Hyper-V Windows 10 QA lab). Zero kernel drivers, zero `C:\Windows\System32` patching, 100% reversible OS integration.
+Modular Windows 10 native performance suite in Rust — **22-crate workspace** (`22` stripped native CLI/daemon/test binaries totaling `29.43 MB` under `[profile.release]` + shared Win32/NT RAII core + E2E differential oracle & automated Hyper-V Windows 10 QA lab). Zero kernel drivers, zero `C:\Windows\System32` patching, 100% reversible OS integration.
 
 ![BetterW10 Before vs After Performance Chart](benchmarks/win-turbo-before-after.png)
 
-## Architecture (21-Crate Rust Workspace)
+## Architecture (22-Crate Rust Workspace)
 
 ### Core Suite & Upgraded Native Replacements (`v2`)
 | Crate | Role | Key Windows 10 Mechanisms |
@@ -37,6 +37,7 @@ Modular Windows 10 native performance suite in Rust — **21-crate workspace** (
 | `win-net` | Dynamic kernel WFP filter, MMCSS/TCP & IpHelper | Crash-safe `FWPM_SESSION_FLAG_DYNAMIC` WFP engine (auto-purged on exit/crash), reversible `SystemResponsiveness`/`TCPNoDelay`/`TcpAckFrequency` backup/restore, `GetIfTable2`/`GetTcpTable2`, `SIO_LOOPBACK_FAST_PATH` probe & loopback bench |
 | `win-io-boost` | NTFS geometry, ProjFS dynamic probe & Dev VHDX | `FSCTL_GET_NTFS_VOLUME_DATA`, reversible `NtfsDisable8dot3`/`LastAccess`/`MftZoneReservation` backup/restore, dynamic `LoadLibraryW("ProjectedFSLib.dll")` probe, `CreateVirtualDisk` Dev VHDX 64K cluster layout |
 | `win-media-audit` | WASAPI low-latency audio & hook/clipboard auditor | RAII `ComGuard` (`MMDeviceEnumerator` + `IAudioClient3::GetSharedModeEnginePeriod` min/default ms + `Disable_SysFx` inspect), `LowLevelHooksTimeout` + local `WH_MOUSE_LL` ping overhead bench, `GetOpenClipboardWindow` lock culprit |
+| `win-svc-opt` | Reversible telemetry & bloat service optimizer | `OpenSCManagerW` + `QueryServiceConfigW` + `ChangeServiceConfigW` (`OwnedScHandle` RAII), curated non-critical Win10 service catalog with strict protected-OS guard (`RpcSs`/`WinDefend`/`WinTurboIndex`), never downgrades already-disabled services, JSON backup/restore (`audit`/`apply`/`restore`) |
 
 ### End-to-End Verification
 | Crate | Role | Scope |
@@ -87,12 +88,12 @@ Live hardware run on Win10 LTSC 1809 (`17763`) via [`lab/bench-pc2.ps1`](lab/ben
 | `wt du` vs `Get-ChildItem -Recurse` (`C:\Windows\System32`) | 4,141.9 ms | 640.6 ms | **6.47x** |
 | `wt hash` (`BLAKE3` 16 MiB vs `Get-FileHash SHA256`) | 370.62 ms | 107.72 ms | **3.44x** |
 | `fast-parse` vs `findstr /I` (10 MiB / 200k lines) | 146.50 ms | 55.02 ms | **2.66x** |
-| `win-telemetry` (`snapshot` instant mode) vs `Get-CimInstance`/`Get-Process` | 87.74 ms | 47.20 ms | **1.86x** (`18.8x` faster than prior 889 ms PDH init) |
-| `win-compress` vs `Compress-Archive` (16 MiB ZIP) | 1,892.89 ms | 1,354.91 ms | **1.40x** |
+| `win-telemetry` (`snapshot` instant mode) vs `Get-CimInstance`/`Get-Process` | 87.39 ms | 46.54 ms | **1.88x** (`19.1x` faster than prior 889 ms PDH init) |
+| `win-compress` vs `Compress-Archive` (16 MiB ZIP) | 1,837.94 ms | 1,326.88 ms | **1.39x** |
 
 Host verification (`x86_64-pc-windows-gnu`, `rustc 1.98`):
-- `cargo clippy --workspace --all-targets -- -D warnings`: **0 warnings across all 21 crates**
-- `cargo test --workspace`: **154 passed, 0 failed across 63 suites** (including `tests-e2e --test vhdx_oracle`, 2,015 hostile NTFS files with 100% BLAKE3/size/mtime/attribute parity)
+- `cargo clippy --workspace --all-targets -- -D warnings`: **0 warnings across all 22 crates**
+- `cargo test --workspace`: **all suites passing across 22 crates** (including `tests-e2e --test vhdx_oracle`, 2,015 hostile NTFS files with 100% BLAKE3/size/mtime/attribute parity)
 
 ## Build & Verification
 
@@ -104,5 +105,5 @@ cargo build --release --workspace
 
 ## Safe OS Integration & Hyper-V Lab
 
-- `scripts/deploy.ps1` / `scripts/rollback.ps1` + `scripts/WinTurbo.psm1`: deploys all `21` stripped release binaries (`28.51 MB` total via `[profile.release]` `strip = "symbols"`) into `BinDir` with `backup-state.json` schema v2 idempotency. Routes `WinTurboUiDaemon` and opt-in daemons (`-EnableScheduler`, `-EnableGuard`, `-EnableMem`) through `win-bg.exe` (`#![windows_subsystem = "windows"]`, `CREATE_NO_WINDOW`, `KILL_ON_JOB_CLOSE`) for zero console windows, disables/restores `WSearch` and `SysMain`, wires `$PROFILE.CurrentUserAllHosts` with a fenced `WinTurbo.psm1` block, configures IFEO `taskmgr.exe` + user `PATH` + clipboard toggle, and stages a self-elevating `Desktop\Revert-BetterW10\REVERT_BETTERW10.bat` backed by local `rollback.ps1`. Never touches `C:\Windows\System32` or `Winlogon\Shell`.
+- `scripts/deploy.ps1` / `scripts/rollback.ps1` + `scripts/WinTurbo.psm1`: deploys the `21` stripped runtime binaries (total workspace `29.43 MB` across `22` executables via `[profile.release]` `strip = "symbols"`) into `BinDir` with `backup-state.json` schema v2 idempotency. Routes `WinTurboUiDaemon` and opt-in daemons (`-EnableScheduler`, `-EnableGuard`, `-EnableMem`) through `win-bg.exe` (`#![windows_subsystem = "windows"]`, `CREATE_NO_WINDOW`, `KILL_ON_JOB_CLOSE`) for zero console windows, disables/restores `WSearch` and `SysMain`, wires `$PROFILE.CurrentUserAllHosts` with a fenced `WinTurbo.psm1` block, configures IFEO `taskmgr.exe` + user `PATH` + clipboard toggle, integrates `win-svc-opt` restore, and stages a self-elevating `Desktop\Revert-BetterW10\REVERT_BETTERW10.bat` backed by local `rollback.ps1`. Never touches `C:\Windows\System32` or `Winlogon\Shell`.
 - `lab/01-setup-vm.ps1` – `lab/06-optimize-pgo.ps1` + `lab/bench-pc2.ps1`: automated Hyper-V VM setup, deterministic hostile/log/EVTX corpus builder, PowerShell Direct & live low-spec hardware benchmark harnesses, 4 Quality Gates (Differential Oracle, Soak leak slope, Zero CrashDump/EventLog/orphan ETW, Deploy+Rollback + `sfc /verifyonly` + `DISM /CheckHealth`), and statistical comparator (`05-compare-runs.py`).

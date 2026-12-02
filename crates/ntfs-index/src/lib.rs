@@ -544,6 +544,20 @@ impl NtfsIndex {
         }
     }
 
+    /// Libère la sur-allocation accumulée lors du scan initial MFT.
+    pub fn shrink_to_fit(&mut self) {
+        self.frns.shrink_to_fit();
+        self.parent_frns.shrink_to_fit();
+        self.name_offsets.shrink_to_fit();
+        self.name_lens.shrink_to_fit();
+        self.attributes.shrink_to_fit();
+        self.alive.shrink_to_fit();
+        self.names_pool.shrink_to_fit();
+        self.names_lower_pool.shrink_to_fit();
+        self.frn_to_slot.shrink_to_fit();
+        self.free_slots.shrink_to_fit();
+    }
+
     #[inline]
     pub fn journal_id(&self) -> u64 {
         self.journal_id
@@ -1471,6 +1485,7 @@ fn build_initial_index_with_volume(
         enum_data.StartFileReferenceNumber = next_start_frn;
     }
 
+    index.shrink_to_fit();
     index.set_initial_scan_ms(start.elapsed().as_secs_f64() * 1000.0);
     Ok(index)
 }

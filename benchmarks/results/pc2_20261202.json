@@ -1,7 +1,7 @@
 {
     "schema_version":  1,
     "system":  {
-                   "timestamp_utc":  "2026-12-02T18:00:33.5344222Z",
+                   "timestamp_utc":  "2026-12-02T18:31:49.8367910Z",
                    "hostname":  "DESKTOP-8AQOOHB",
                    "manufacturer":  "Acer",
                    "model":  "Aspire ES1-731",
@@ -28,34 +28,34 @@
                            "rust_cmd":  "ntfs-index.exe query -p \".dll\" -l 200 --json",
                            "native":  {
                                           "runs":  5,
-                                          "p50_ms":  1020.345,
-                                          "p95_ms":  1025.555,
-                                          "min_ms":  1009.517,
-                                          "max_ms":  1026.707,
+                                          "p50_ms":  1005.762,
+                                          "p95_ms":  1009.192,
+                                          "min_ms":  977.044,
+                                          "max_ms":  1009.294,
                                           "samples_ms":  [
-                                                             1026.707,
-                                                             1020.345,
-                                                             1017.891,
-                                                             1009.517,
-                                                             1020.946
+                                                             1008.784,
+                                                             1009.294,
+                                                             1004.7,
+                                                             977.044,
+                                                             1005.762
                                                          ]
                                       },
                            "rust":  {
                                         "runs":  5,
-                                        "p50_ms":  92.58,
-                                        "p95_ms":  97.252,
-                                        "min_ms":  91.931,
-                                        "max_ms":  98.158,
+                                        "p50_ms":  92.393,
+                                        "p95_ms":  97.152,
+                                        "min_ms":  90.976,
+                                        "max_ms":  98.292,
                                         "samples_ms":  [
-                                                           93.627,
-                                                           98.158,
-                                                           92.58,
-                                                           91.931,
-                                                           92.299
+                                                           92.393,
+                                                           98.292,
+                                                           92.594,
+                                                           90.976,
+                                                           91.657
                                                        ]
                                     },
-                           "speedup":  11.02,
-                           "speedup_p95":  10.55
+                           "speedup":  10.89,
+                           "speedup_p95":  10.39
                        },
                        {
                            "id":  "log_search",
@@ -66,34 +66,34 @@
                            "rust_cmd":  "fast-parse.exe search sample.log \"ERROR\" --count-only --json",
                            "native":  {
                                           "runs":  5,
-                                          "p50_ms":  146.504,
-                                          "p95_ms":  155.181,
-                                          "min_ms":  144.055,
-                                          "max_ms":  156.349,
+                                          "p50_ms":  145.691,
+                                          "p95_ms":  155.564,
+                                          "min_ms":  142.886,
+                                          "max_ms":  156.905,
                                           "samples_ms":  [
-                                                             150.508,
-                                                             144.055,
-                                                             145.704,
-                                                             146.504,
-                                                             156.349
+                                                             150.199,
+                                                             142.886,
+                                                             145.624,
+                                                             145.691,
+                                                             156.905
                                                          ]
                                       },
                            "rust":  {
                                         "runs":  5,
-                                        "p50_ms":  55.024,
-                                        "p95_ms":  66.498,
-                                        "min_ms":  54.635,
-                                        "max_ms":  68.987,
+                                        "p50_ms":  56.208,
+                                        "p95_ms":  59.123,
+                                        "min_ms":  55.081,
+                                        "max_ms":  59.313,
                                         "samples_ms":  [
-                                                           54.635,
-                                                           56.543,
-                                                           55.024,
-                                                           54.91,
-                                                           68.987
+                                                           56.208,
+                                                           58.361,
+                                                           59.313,
+                                                           55.138,
+                                                           55.081
                                                        ]
                                     },
-                           "speedup":  2.66,
-                           "speedup_p95":  2.33
+                           "speedup":  2.59,
+                           "speedup_p95":  2.63
                        },
                        {
                            "id":  "telemetry",
@@ -104,34 +104,34 @@
                            "rust_cmd":  "win-telemetry.exe snapshot --top 20 --json",
                            "native":  {
                                           "runs":  5,
-                                          "p50_ms":  87.743,
-                                          "p95_ms":  89.624,
-                                          "min_ms":  86.35,
-                                          "max_ms":  89.717,
+                                          "p50_ms":  87.386,
+                                          "p95_ms":  90.081,
+                                          "min_ms":  85.634,
+                                          "max_ms":  90.513,
                                           "samples_ms":  [
-                                                             89.717,
-                                                             87.743,
-                                                             89.254,
-                                                             86.724,
-                                                             86.35
+                                                             90.513,
+                                                             85.634,
+                                                             87.386,
+                                                             88.353,
+                                                             86.479
                                                          ]
                                       },
                            "rust":  {
                                         "runs":  5,
-                                        "p50_ms":  47.201,
-                                        "p95_ms":  49.305,
-                                        "min_ms":  46.129,
-                                        "max_ms":  49.522,
+                                        "p50_ms":  46.542,
+                                        "p95_ms":  50.924,
+                                        "min_ms":  45.119,
+                                        "max_ms":  51.724,
                                         "samples_ms":  [
-                                                           47.057,
-                                                           47.201,
-                                                           49.522,
-                                                           46.129,
-                                                           48.439
+                                                           45.119,
+                                                           46.542,
+                                                           51.724,
+                                                           47.724,
+                                                           45.898
                                                        ]
                                     },
-                           "speedup":  1.86,
-                           "speedup_p95":  1.82
+                           "speedup":  1.88,
+                           "speedup_p95":  1.77
                        },
                        {
                            "id":  "hash_sha256",
@@ -142,34 +142,34 @@
                            "rust_cmd":  "wt.exe hash test16m.bin --algo sha256 --json",
                            "native":  {
                                           "runs":  5,
-                                          "p50_ms":  370.622,
-                                          "p95_ms":  371.06,
-                                          "min_ms":  369.039,
-                                          "max_ms":  371.089,
+                                          "p50_ms":  371.013,
+                                          "p95_ms":  374.886,
+                                          "min_ms":  368.554,
+                                          "max_ms":  375.615,
                                           "samples_ms":  [
-                                                             370.622,
-                                                             371.089,
-                                                             370.944,
-                                                             369.039,
-                                                             369.828
+                                                             375.615,
+                                                             371.013,
+                                                             369.759,
+                                                             368.554,
+                                                             371.97
                                                          ]
                                       },
                            "rust":  {
                                         "runs":  5,
-                                        "p50_ms":  347.342,
-                                        "p95_ms":  357.159,
-                                        "min_ms":  346.231,
-                                        "max_ms":  359.543,
+                                        "p50_ms":  347.083,
+                                        "p95_ms":  358.62,
+                                        "min_ms":  343.713,
+                                        "max_ms":  361.432,
                                         "samples_ms":  [
-                                                           346.231,
-                                                           359.543,
-                                                           347.625,
-                                                           347.342,
-                                                           346.502
+                                                           346.572,
+                                                           361.432,
+                                                           347.083,
+                                                           343.713,
+                                                           347.37
                                                        ]
                                     },
                            "speedup":  1.07,
-                           "speedup_p95":  1.04
+                           "speedup_p95":  1.05
                        },
                        {
                            "id":  "hash_blake3",
@@ -180,34 +180,34 @@
                            "rust_cmd":  "wt.exe hash test16m.bin --algo blake3 --json",
                            "native":  {
                                           "runs":  5,
-                                          "p50_ms":  370.622,
-                                          "p95_ms":  371.06,
-                                          "min_ms":  369.039,
-                                          "max_ms":  371.089,
+                                          "p50_ms":  371.013,
+                                          "p95_ms":  374.886,
+                                          "min_ms":  368.554,
+                                          "max_ms":  375.615,
                                           "samples_ms":  [
-                                                             370.622,
-                                                             371.089,
-                                                             370.944,
-                                                             369.039,
-                                                             369.828
+                                                             375.615,
+                                                             371.013,
+                                                             369.759,
+                                                             368.554,
+                                                             371.97
                                                          ]
                                       },
                            "rust":  {
                                         "runs":  5,
-                                        "p50_ms":  107.719,
-                                        "p95_ms":  108.735,
-                                        "min_ms":  107.309,
-                                        "max_ms":  108.944,
+                                        "p50_ms":  107.681,
+                                        "p95_ms":  108.544,
+                                        "min_ms":  107.074,
+                                        "max_ms":  108.746,
                                         "samples_ms":  [
-                                                           107.309,
-                                                           107.719,
-                                                           107.901,
-                                                           107.4,
-                                                           108.944
+                                                           107.58,
+                                                           107.681,
+                                                           107.737,
+                                                           108.746,
+                                                           107.074
                                                        ]
                                     },
-                           "speedup":  3.44,
-                           "speedup_p95":  3.41
+                           "speedup":  3.45,
+                           "speedup_p95":  3.45
                        },
                        {
                            "id":  "file_copy",
@@ -218,34 +218,34 @@
                            "rust_cmd":  "fast-copy.exe copy test16m.bin --json",
                            "native":  {
                                           "runs":  5,
-                                          "p50_ms":  140.676,
-                                          "p95_ms":  146.689,
-                                          "min_ms":  139.822,
-                                          "max_ms":  147.818,
+                                          "p50_ms":  139.924,
+                                          "p95_ms":  142.351,
+                                          "min_ms":  139,
+                                          "max_ms":  142.54,
                                           "samples_ms":  [
-                                                             147.818,
-                                                             140.676,
-                                                             142.174,
-                                                             140.671,
-                                                             139.822
+                                                             139.924,
+                                                             139,
+                                                             139.85,
+                                                             141.595,
+                                                             142.54
                                                          ]
                                       },
                            "rust":  {
                                         "runs":  5,
-                                        "p50_ms":  145.327,
-                                        "p95_ms":  153.507,
-                                        "min_ms":  143.797,
-                                        "max_ms":  155.025,
+                                        "p50_ms":  143.077,
+                                        "p95_ms":  146.127,
+                                        "min_ms":  139.016,
+                                        "max_ms":  146.799,
                                         "samples_ms":  [
-                                                           143.797,
-                                                           155.025,
-                                                           144.297,
-                                                           147.434,
-                                                           145.327
+                                                           139.016,
+                                                           143.077,
+                                                           143.439,
+                                                           146.799,
+                                                           142.891
                                                        ]
                                     },
-                           "speedup":  0.97,
-                           "speedup_p95":  0.96
+                           "speedup":  0.98,
+                           "speedup_p95":  0.97
                        },
                        {
                            "id":  "archive_pack",
@@ -256,34 +256,34 @@
                            "rust_cmd":  "win-compress.exe pack test16m.bin out.zip",
                            "native":  {
                                           "runs":  5,
-                                          "p50_ms":  1892.888,
-                                          "p95_ms":  2116.606,
-                                          "min_ms":  1843.839,
-                                          "max_ms":  2156.022,
+                                          "p50_ms":  1837.94,
+                                          "p95_ms":  1863.696,
+                                          "min_ms":  1795.981,
+                                          "max_ms":  1866.445,
                                           "samples_ms":  [
-                                                             1884.369,
-                                                             1892.888,
-                                                             1958.942,
-                                                             2156.022,
-                                                             1843.839
+                                                             1795.981,
+                                                             1803.86,
+                                                             1852.7,
+                                                             1837.94,
+                                                             1866.445
                                                          ]
                                       },
                            "rust":  {
                                         "runs":  5,
-                                        "p50_ms":  1354.913,
-                                        "p95_ms":  1359.696,
-                                        "min_ms":  1335.199,
-                                        "max_ms":  1359.866,
+                                        "p50_ms":  1326.875,
+                                        "p95_ms":  1350.415,
+                                        "min_ms":  1312.335,
+                                        "max_ms":  1353.823,
                                         "samples_ms":  [
-                                                           1343.524,
-                                                           1335.199,
-                                                           1359.018,
-                                                           1354.913,
-                                                           1359.866
+                                                           1353.823,
+                                                           1336.783,
+                                                           1320.048,
+                                                           1326.875,
+                                                           1312.335
                                                        ]
                                     },
-                           "speedup":  1.4,
-                           "speedup_p95":  1.56
+                           "speedup":  1.39,
+                           "speedup_p95":  1.38
                        }
                    ],
     "audits":  {
@@ -291,7 +291,7 @@
                                            "name":  "win-power audit",
                                            "status":  "ok",
                                            "exit_code":  0,
-                                           "elapsed_ms":  43.923,
+                                           "elapsed_ms":  431.99,
                                            "data":  null,
                                            "raw_output":  "Active scheme: WinTurbo Low-Latency (ca297d4b-fa53-42e1-b31c-4fa326890469)\nC-States preserved (IDLEDISABLE=0): true\n  - Processor Idle Disable (C-States Guardrail): current=Some(0), target=None [guardrail: untouched]\n  - Processor Core Parking Min Cores (CPMINCORES): current=Some(100), target=Some(100)\n  - Processor Energy Performance Preference (PERFEPP): current=Some(0), target=Some(0)\n  - AHCI Link Power Management (HIPM/DIPM): current=Some(0), target=Some(0)\n  - Primary NVMe Idle Timeout (ms): current=Some(3000), target=Some(3000)\n  - USB Selective Suspend (AC): current=Some(0), target=Some(0)"
                                        },
@@ -299,7 +299,7 @@
                                          "name":  "win-net audit",
                                          "status":  "ok",
                                          "exit_code":  0,
-                                         "elapsed_ms":  39.913,
+                                         "elapsed_ms":  432.342,
                                          "data":  null,
                                          "raw_output":  "MMCSS NetworkThrottlingIndex: Some(4294967295)\nMMCSS SystemResponsiveness:   Some(0)\nConfigured IPv4 interfaces (1):\n  - {24dfe8a4-9919-415d-bb73-9b6f5eb3da04} (192.168.1.9): TCPNoDelay=Some(1), TcpAckFrequency=Some(1)"
                                      },
@@ -307,7 +307,7 @@
                                               "name":  "win-io-boost audit",
                                               "status":  "ok",
                                               "exit_code":  0,
-                                              "elapsed_ms":  45.51,
+                                              "elapsed_ms":  420.605,
                                               "data":  null,
                                               "raw_output":  "NTFS Volume (C) [\\\\.\\C:]\n  Note: FSCTL_GET_NTFS_VOLUME_DATA unavailable (non-NTFS or restricted volume: 0x80070001 - Fonction incorrecte.).\nRegistry (HKLM\\SYSTEM\\CurrentControlSet\\Control\\FileSystem)\n  NtfsDisable8dot3NameCreation: Some(1)\n  NtfsDisableLastAccessUpdate:  Some(2147483649)\n  NtfsMftZoneReservation:       Some(2)\n  - 8.3 short name creation is disabled on all volumes (1).\n  - Last-access timestamp updates are disabled (0x80000001).\n  - MFT zone reservation is elevated to level 2.\nProjFS (ProjectedFSLib.dll): available=false | ProjectedFSLib.dll is not installed or enabled (enable Windows Optional Feature `Client-ProjFS`)."
                                           },
@@ -315,7 +315,7 @@
                                                   "name":  "win-explorer-fix audit",
                                                   "status":  "ok",
                                                   "exit_code":  0,
-                                                  "elapsed_ms":  57.151,
+                                                  "elapsed_ms":  476.57,
                                                   "data":  null,
                                                   "raw_output":  "FolderType=Some(\"NotSpecified\") (ok=true) BagMRU=Some(20000) (ok=true) MinAnimate=Some(\"0\") Transparency=Some(0)"
                                               },
@@ -323,7 +323,7 @@
                                                    "name":  "win-explorer-fix scan-shares --json",
                                                    "status":  "ok",
                                                    "exit_code":  0,
-                                                   "elapsed_ms":  106.933,
+                                                   "elapsed_ms":  109.39,
                                                    "data":  {
                                                                 "files_scanned":  45,
                                                                 "registry_keys_scanned":  8,
@@ -340,9 +340,9 @@
                                                                                                           ],
                                                                                               "reachable":  true,
                                                                                               "probe_phase":  "ok",
-                                                                                              "dns_latency_ms":  19.001,
-                                                                                              "tcp_latency_ms":  2.1877,
-                                                                                              "probe_latency_ms":  21.3489,
+                                                                                              "dns_latency_ms":  19.4027,
+                                                                                              "tcp_latency_ms":  4.8291,
+                                                                                              "probe_latency_ms":  24.4426,
                                                                                               "resolved_ips":  [
                                                                                                                    "192.168.1.254"
                                                                                                                ],
@@ -357,9 +357,9 @@
                                                                                                           ],
                                                                                               "reachable":  true,
                                                                                               "probe_phase":  "ok",
-                                                                                              "dns_latency_ms":  19.001,
-                                                                                              "tcp_latency_ms":  2.1877,
-                                                                                              "probe_latency_ms":  21.3489,
+                                                                                              "dns_latency_ms":  19.4027,
+                                                                                              "tcp_latency_ms":  4.8291,
+                                                                                              "probe_latency_ms":  24.4426,
                                                                                               "resolved_ips":  [
                                                                                                                    "192.168.1.254"
                                                                                                                ],
@@ -376,25 +376,25 @@
                                           "name":  "win-mem status",
                                           "status":  "ok",
                                           "exit_code":  0,
-                                          "elapsed_ms":  40.916,
+                                          "elapsed_ms":  40.438,
                                           "data":  null,
-                                          "raw_output":  "load=42% avail=2287MB / 3999MB pagefile_avail=10567MB / 12191MB page_reads=511804 page_read_ios=68593"
+                                          "raw_output":  "load=45% avail=2170MB / 3999MB pagefile_avail=10445MB / 12191MB page_reads=552547 page_read_ios=84048"
                                       },
                    "win_guard_status":  {
                                             "name":  "win-guard status",
                                             "status":  "ok",
                                             "exit_code":  0,
-                                            "elapsed_ms":  65.067,
+                                            "elapsed_ms":  62.826,
                                             "data":  null,
-                                            "raw_output":  "win-guard status\n  Idle time         : 331844 ms\n  Notification state: AcceptsNotifications (fullscreen/busy: false)\n  Total processes   : 85\n  Maintenance hogs  : 3 detected\n    - pid=3860   exe=WmiPrvSE.exe             ppl=Some(false) prio=normal io=Normal page=Normal eligible=true\n    - pid=4920   exe=WmiPrvSE.exe             ppl=Some(false) prio=normal io=Normal page=Normal eligible=true\n    - pid=4324   exe=TiWorker.exe             ppl=Some(false) prio=normal io=Normal page=Normal eligible=true"
+                                            "raw_output":  "win-guard status\n  Idle time         : 105953 ms\n  Notification state: AcceptsNotifications (fullscreen/busy: false)\n  Total processes   : 84\n  Maintenance hogs  : 2 detected\n    - pid=8      exe=WmiPrvSE.exe             ppl=Some(false) prio=normal io=Normal page=Normal eligible=true\n    - pid=2308   exe=WmiPrvSE.exe             ppl=Some(false) prio=normal io=Normal page=Normal eligible=true"
                                         },
                    "win_scheduler_status":  {
                                                 "name":  "win-scheduler status",
                                                 "status":  "ok",
                                                 "exit_code":  0,
-                                                "elapsed_ms":  49.02,
+                                                "elapsed_ms":  48.317,
                                                 "data":  null,
-                                                "raw_output":  "NT Timer: current=4992 (0.499 ms) | min=156250 (15.625 ms) | max=5000 (0.500 ms)\nForeground: hwnd=0x402F6 pid=3480 tid=1056 exe=cmd.exe prio=HIGH_PRIORITY_CLASS title=\"Bridge Agent [RUNNING: powershell -ExecutionPolicy Bypass ...] ├ö├╣├à PID 4040\""
+                                                "raw_output":  "NT Timer: current=9984 (0.998 ms) | min=156250 (15.625 ms) | max=5000 (0.500 ms)\nForeground: hwnd=0x100FE pid=2348 tid=2092 exe=explorer.exe prio=NORMAL_PRIORITY_CLASS title=\"Program Manager\""
                                             }
                },
     "winturbo_state":  {
@@ -421,6 +421,11 @@
                                              "task_name":  "WinTurboScheduler",
                                              "task_path":  "\\",
                                              "state":  "Running"
+                                         },
+                                         {
+                                             "task_name":  "WinTurboStartupWarm",
+                                             "task_path":  "\\",
+                                             "state":  "Ready"
                                          },
                                          {
                                              "task_name":  "WinTurboUiDaemon",

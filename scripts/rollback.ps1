@@ -599,6 +599,28 @@ if ((Test-Path -LiteralPath $explorerBackupPath) -and (Test-Path -LiteralPath $w
     }
 }
 
+$svcOptBackupPath = Join-Path $backupsDir "svc-opt-backup.json"
+$winSvcOptExe = Join-Path $effectiveBinDir "win-svc-opt.exe"
+if ((Test-Path -LiteralPath $svcOptBackupPath) -and (Test-Path -LiteralPath $winSvcOptExe)) {
+    if ($PSCmdlet.ShouldProcess($svcOptBackupPath, "Restore services via win-svc-opt.exe")) {
+        $svcOut = & $winSvcOptExe restore --backup $svcOptBackupPath --apply 2>&1
+        if ($LASTEXITCODE -ne 0) {
+            Write-Warning "[SVC-OPT] win-svc-opt restore returned exit ${LASTEXITCODE}: $svcOut"
+        }
+        else {
+            Write-Host "[SVC-OPT] Restored services from $svcOptBackupPath"
+        }
+    }
+}
+
+$warmTask = Get-ScheduledTask -TaskName "WinTurboStartupWarm" -ErrorAction SilentlyContinue
+if ($null -ne $warmTask) {
+    if ($PSCmdlet.ShouldProcess("WinTurboStartupWarm", "Unregister startup warm scheduled task")) {
+        Unregister-ScheduledTask -TaskName "WinTurboStartupWarm" -Confirm:$false
+        Write-Host "[TASK] Unregistered WinTurboStartupWarm"
+    }
+}
+
 Remove-HostsFreeboxEntry
 
 # 5e. Clean up Desktop Revert-BetterW10 folder safely

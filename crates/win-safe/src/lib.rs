@@ -17,6 +17,7 @@ use windows::Win32::System::Diagnostics::Etw::{
     EVENT_TRACE_PROPERTIES, PROCESSTRACE_HANDLE, WNODE_FLAG_TRACED_GUID,
 };
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+use windows::Win32::System::Memory::{SetProcessWorkingSetSizeEx, SETPROCESSWORKINGSETSIZEEX_FLAGS};
 use windows::Win32::System::ProcessStatus::{
     GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
 };
@@ -997,6 +998,21 @@ pub fn is_process_protected_ppl(process: HANDLE) -> WinResult<bool> {
     ntstatus_to_result("NtQueryInformationProcess(ProcessProtectionInformation)", status)?;
     let prot_type = prot.level & 0x07;
     Ok(prot_type > 0)
+}
+
+/// Demande au noyau de libérer les pages de working set inutilisées du processus courant (`(SIZE_T)-1`).
+pub fn trim_current_process_working_set() -> WinResult<()> {
+    // SAFETY: `GetCurrentProcess()` retourne un pseudo-handle valide; passer `usize::MAX` pour min et max
+    // demande à Windows de vider les pages de travail excédentaires sans fixer de plafond dur.
+    unsafe {
+        SetProcessWorkingSetSizeEx(
+            GetCurrentProcess(),
+            usize::MAX,
+            usize::MAX,
+            SETPROCESSWORKINGSETSIZEEX_FLAGS(0),
+        )
+    }
+    .map_err(|e| WinError::from_windows("SetProcessWorkingSetSizeEx(trim)", e))
 }
 
 #[cfg(test)]

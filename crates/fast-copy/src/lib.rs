@@ -3241,7 +3241,6 @@ pub fn copy_path_with_options(
 ) -> CopyResult<CopyReport> {
     let cfg = &opts.base;
     let start = Instant::now();
-    let src_profile = detect_storage_profile(src);
     let profile = detect_storage_profile(dst);
     let workers = cfg.workers.unwrap_or(profile.recommended_workers).max(1);
     let queue_depth = cfg
@@ -3256,11 +3255,29 @@ pub fn copy_path_with_options(
         source,
     })?;
 
-    let is_same_disk = detect_disk_topology(&src_ext, &dst_ext).is_same_physical_disk();
-    let dst_caps = query_volume_capabilities(&dst_ext);
-    let try_refs = opts.clone_refs && dst_caps.supports_block_refcounting && same_volume(&src_ext, &dst_ext);
-    let allow_sparse = opts.sparse && dst_caps.supports_sparse;
-    let prefer_ioring = (cfg.use_ioring || profile.ioring_available) && ioring_available_for_write();
+    let is_same_disk = if meta.is_dir() {
+        detect_disk_topology(&src_ext, &dst_ext).is_same_physical_disk()
+    } else {
+        same_volume(&src_ext, &dst_ext)
+    };
+    let (dst_caps, try_refs, allow_sparse) = if opts.clone_refs || opts.sparse {
+        let caps = query_volume_capabilities(&dst_ext);
+        let refs = opts.clone_refs && caps.supports_block_refcounting && same_volume(&src_ext, &dst_ext);
+        let sparse = opts.sparse && caps.supports_sparse;
+        (caps, refs, sparse)
+    } else {
+        (
+            VolumeCapabilities {
+                cluster_size: SECTOR_ALIGNMENT as u64,
+                supports_sparse: false,
+                supports_block_refcounting: false,
+            },
+            false,
+            false,
+        )
+    };
+    let prefer_ioring = (cfg.use_ioring || (meta.is_dir() && profile.ioring_available))
+        && ioring_available_for_write();
     let sync_opts = SyncCheckOptions {
         verify_blake3: cfg.verify_sync_hash,
         mtime_tolerance_100ns: cfg.mtime_tolerance_100ns,
@@ -3372,6 +3389,7 @@ pub fn copy_path_with_options(
             }
         }
     } else if meta.is_dir() {
+        let src_profile = detect_storage_profile(src);
         let mut dirs: Vec<PathBuf> = Vec::new();
         let mut entries: Vec<WorkEntry> = Vec::new();
         let mut fallback_items: Vec<(PathBuf, PathBuf)> = Vec::new();
