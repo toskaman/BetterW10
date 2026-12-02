@@ -1710,6 +1710,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "72069c3113ab32ab29e5584db3c6ec55d416895e60715417b5b883a357c3e471"
 
 [[package]]
+name = "win-cache-mgr"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "mimalloc",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "win-safe",
+ "windows",
+]
+
+[[package]]
 name = "win-cleaner"
 version = "0.1.0"
 dependencies = [
@@ -1741,6 +1754,7 @@ dependencies = [
  "thiserror 2.0.21",
  "win-cleaner",
  "win-compress",
+ "win-dns",
  "win-safe",
  "win-telemetry",
  "windows",
@@ -1762,6 +1776,19 @@ dependencies = [
  "windows",
  "zip",
  "zstd",
+]
+
+[[package]]
+name = "win-crash-guard"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "mimalloc",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "win-safe",
+ "windows",
 ]
 
 [[package]]
@@ -1926,6 +1953,19 @@ dependencies = [
 
 [[package]]
 name = "win-svc-opt"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "mimalloc",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "win-safe",
+ "windows",
+]
+
+[[package]]
+name = "win-task-opt"
 version = "0.1.0"
 dependencies = [
  "clap",

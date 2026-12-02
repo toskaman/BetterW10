@@ -2,15 +2,17 @@
 
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
+use std::path::Path;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use win_safe::{is_process_protected_ppl, to_wide_null, OwnedHandle, WinError};
-use windows::core::{PCSTR, PCWSTR};
+use windows::core::{PCSTR, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
-    GetLastError, ERROR_PRIVILEGE_NOT_HELD, ERROR_SUCCESS, HANDLE, LUID,
+    GetLastError, BOOL, ERROR_FILE_NOT_FOUND, ERROR_PRIVILEGE_NOT_HELD, ERROR_SUCCESS, HANDLE,
+    LUID,
 };
 use windows::Win32::Security::{
     AdjustTokenPrivileges, LookupPrivilegeValueW, LUID_AND_ATTRIBUTES, SE_PRIVILEGE_ENABLED,
@@ -22,14 +24,23 @@ use windows::Win32::System::Memory::{
     QUOTA_LIMITS_HARDWS_MIN_DISABLE, QUOTA_LIMITS_HARDWS_MIN_ENABLE,
     SETPROCESSWORKINGSETSIZEEX_FLAGS,
 };
-use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+use windows::Win32::System::ProcessStatus::{
+    EnumPageFilesW, EnumProcesses, GetProcessMemoryInfo, K32EmptyWorkingSet,
+    ENUM_PAGE_FILE_INFORMATION, PROCESS_MEMORY_COUNTERS,
+};
+use windows::Win32::System::Registry::{
+    RegCloseKey, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY, HKEY_LOCAL_MACHINE,
+    KEY_QUERY_VALUE, KEY_SET_VALUE, REG_MULTI_SZ, REG_VALUE_TYPE,
+};
 use windows::Win32::System::SystemInformation::{
     GetSystemInfo, GlobalMemoryStatusEx, MEMORYSTATUSEX, SYSTEM_INFO,
 };
 use windows::Win32::System::Threading::{
-    GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_INFORMATION,
-    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA,
+    GetCurrentProcess, OpenProcess, OpenProcessToken, QueryFullProcessImageNameW,
+    PROCESS_NAME_WIN32, PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_SET_QUOTA,
 };
+use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
 /// `SYSTEM_INFORMATION_CLASS::SystemPerformanceInformation`
 pub const SYSTEM_PERFORMANCE_INFORMATION: u32 = 2;
@@ -80,6 +91,18 @@ pub enum MemError {
 
     #[error("Invalid working-set guard target: {reason}")]
     InvalidWorkingSetTarget { reason: String },
+
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+
+    #[error("JSON serialization error: {0}")]
+    Json(#[from] serde_json::Error),
+
+    #[error("Invalid pagefile policy: {reason}")]
+    InvalidPagefilePolicy { reason: String },
+
+    #[error("Unsupported backup manifest schema version {found} (expected {expected})")]
+    UnsupportedBackupSchema { found: u32, expected: u32 },
 }
 
 pub type MemResult<T> = Result<T, MemError>;
@@ -796,6 +819,685 @@ impl Drop for WorkingSetGuard {
     }
 }
 
+/// Process image names that `IdleTrimmer` must NEVER trim.
+pub const IDLE_TRIM_BLOCKLIST: &[&str] = &[
+    "msmpeng.exe",
+    "dwm.exe",
+    "csrss.exe",
+    "lsass.exe",
+    "wininit.exe",
+    "services.exe",
+    "audiodg.exe",
+    "winturboindex",
+    "winturboindex.exe",
+    "ntfs-index.exe",
+];
+
+/// Returns `true` when `pid` or `exe_name` must be skipped by `IdleTrimmer`.
+pub fn is_idle_trim_skipped(
+    pid: u32,
+    self_pid: u32,
+    foreground_pid: Option<u32>,
+    exe_name: &str,
+) -> bool {
+    if pid <= 4 || pid == self_pid || foreground_pid == Some(pid) {
+        return true;
+    }
+    let lower = exe_name.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return true;
+    }
+    IDLE_TRIM_BLOCKLIST.iter().any(|&b| b == lower)
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct IdleTrimPolicy {
+    /// Only consider background non-PPL processes whose working set exceeds this threshold.
+    pub min_ws_bytes: u64,
+    /// Skip trimming when system `PageReadCount` delta exceeds this threshold (anti-thrash gate).
+    pub max_hard_fault_delta: u32,
+    /// When true, evaluates candidates without calling `K32EmptyWorkingSet`.
+    pub dry_run: bool,
+}
+
+impl Default for IdleTrimPolicy {
+    fn default() -> Self {
+        Self {
+            min_ws_bytes: 32 * 1024 * 1024,
+            max_hard_fault_delta: 200,
+            dry_run: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IdleTrimCandidate {
+    pub pid: u32,
+    pub name: String,
+    pub ws_before_bytes: u64,
+    pub ws_after_bytes: u64,
+    pub trimmed: bool,
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IdleTrimReport {
+    pub dry_run: bool,
+    pub hard_fault_gated: bool,
+    pub hard_fault_delta: Option<HardFaultDelta>,
+    pub foreground_pid: Option<u32>,
+    pub scanned_pids: usize,
+    pub trimmed_count: usize,
+    pub skipped_protected: usize,
+    pub skipped_below_threshold: usize,
+    pub failed_count: usize,
+    pub bytes_reclaimed: u64,
+    pub candidates: Vec<IdleTrimCandidate>,
+}
+
+fn foreground_process_id() -> Option<u32> {
+    // SAFETY: `GetForegroundWindow` is safe to call from any thread; null HWND means no foreground window.
+    let hwnd = unsafe { GetForegroundWindow() };
+    if hwnd.0.is_null() {
+        return None;
+    }
+    let mut pid = 0u32;
+    // SAFETY: `hwnd` is non-null and `pid` is a valid writable out-pointer.
+    let tid = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    if tid == 0 || pid == 0 {
+        None
+    } else {
+        Some(pid)
+    }
+}
+
+fn enumerate_pids() -> MemResult<Vec<u32>> {
+    let mut buf = vec![0u32; 2048];
+    for _ in 0..4 {
+        let mut bytes_needed = 0u32;
+        let cap_bytes = (buf.len() * size_of::<u32>()) as u32;
+        // SAFETY: `buf` is writable for `cap_bytes` bytes and `bytes_needed` is valid.
+        unsafe { EnumProcesses(buf.as_mut_ptr(), cap_bytes, &mut bytes_needed) }?;
+        let count = (bytes_needed as usize) / size_of::<u32>();
+        if count < buf.len() {
+            buf.truncate(count);
+            return Ok(buf);
+        }
+        buf.resize(buf.len().saturating_mul(2), 0);
+    }
+    Ok(buf)
+}
+
+fn query_process_basename(handle: HANDLE) -> Option<String> {
+    let mut wide = [0u16; 512];
+    let mut len = wide.len() as u32;
+    // SAFETY: `handle` has query rights and `wide` has capacity `len`.
+    unsafe {
+        QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_WIN32,
+            PWSTR(wide.as_mut_ptr()),
+            &mut len,
+        )
+    }
+    .ok()?;
+    let full = String::from_utf16_lossy(&wide[..len as usize]);
+    let base = full.rsplit('\\').next().unwrap_or(&full);
+    if base.is_empty() {
+        None
+    } else {
+        Some(base.to_string())
+    }
+}
+
+/// Hard-fault-gated background working-set trimmer using `K32EmptyWorkingSet`.
+#[derive(Debug)]
+pub struct IdleTrimmer {
+    policy: IdleTrimPolicy,
+    last_perf: Option<SystemPerformanceSnapshot>,
+}
+
+impl IdleTrimmer {
+    pub fn new(policy: IdleTrimPolicy) -> Self {
+        Self {
+            policy,
+            last_perf: None,
+        }
+    }
+
+    pub fn seed_performance_baseline(&mut self, baseline: SystemPerformanceSnapshot) {
+        self.last_perf = Some(baseline);
+    }
+
+    /// Returns `true` when paging activity is already high and trimming should be skipped.
+    #[inline]
+    pub fn is_high_hard_fault_activity(&self, delta: Option<HardFaultDelta>) -> bool {
+        delta.is_some_and(|d| d.page_read_delta > self.policy.max_hard_fault_delta)
+    }
+
+    /// Evaluates system hard-fault delta and trims eligible background non-PPL working sets.
+    pub fn trim_if_safe(&mut self) -> MemResult<IdleTrimReport> {
+        let curr_perf = query_system_performance()?;
+        let hard_fault_delta = self
+            .last_perf
+            .map(|prev| curr_perf.hard_fault_delta_since(&prev));
+        self.last_perf = Some(curr_perf);
+
+        let foreground_pid = foreground_process_id();
+        if self.is_high_hard_fault_activity(hard_fault_delta) {
+            return Ok(IdleTrimReport {
+                dry_run: self.policy.dry_run,
+                hard_fault_gated: true,
+                hard_fault_delta,
+                foreground_pid,
+                scanned_pids: 0,
+                trimmed_count: 0,
+                skipped_protected: 0,
+                skipped_below_threshold: 0,
+                failed_count: 0,
+                bytes_reclaimed: 0,
+                candidates: Vec::new(),
+            });
+        }
+
+        let pids = enumerate_pids()?;
+        let self_pid = std::process::id();
+        let mut trimmed_count = 0usize;
+        let mut skipped_protected = 0usize;
+        let mut skipped_below_threshold = 0usize;
+        let mut failed_count = 0usize;
+        let mut bytes_reclaimed = 0u64;
+        let mut candidates = Vec::new();
+
+        for &pid in &pids {
+            if pid <= 4 || pid == self_pid || foreground_pid == Some(pid) {
+                skipped_protected += 1;
+                continue;
+            }
+
+            // SAFETY: Limited query open for PPL + image name inspection.
+            let Ok(raw_q) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) })
+            else {
+                skipped_protected += 1;
+                continue;
+            };
+            // SAFETY: `raw_q` was returned by `OpenProcess`.
+            let Ok(qh) = (unsafe { OwnedHandle::from_raw(raw_q, "OpenProcess(idle_trim_query)") })
+            else {
+                skipped_protected += 1;
+                continue;
+            };
+
+            if is_process_protected_ppl(qh.raw()).unwrap_or(true) {
+                skipped_protected += 1;
+                continue;
+            }
+
+            let Some(name) = query_process_basename(qh.raw()) else {
+                skipped_protected += 1;
+                continue;
+            };
+
+            if is_idle_trim_skipped(pid, self_pid, foreground_pid, &name) {
+                skipped_protected += 1;
+                continue;
+            }
+
+            // SAFETY: `PROCESS_MEMORY_COUNTERS` is a plain C struct safe to zero-initialize.
+            let mut pmc: PROCESS_MEMORY_COUNTERS = unsafe { zeroed() };
+            pmc.cb = size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+            // SAFETY: `qh` holds `PROCESS_QUERY_LIMITED_INFORMATION` and `pmc.cb` is exact.
+            if unsafe { GetProcessMemoryInfo(qh.raw(), &mut pmc, pmc.cb) }.is_err() {
+                skipped_protected += 1;
+                continue;
+            }
+            let ws_before = pmc.WorkingSetSize as u64;
+            if ws_before <= self.policy.min_ws_bytes {
+                skipped_below_threshold += 1;
+                continue;
+            }
+            drop(qh);
+
+            if self.policy.dry_run {
+                candidates.push(IdleTrimCandidate {
+                    pid,
+                    name,
+                    ws_before_bytes: ws_before,
+                    ws_after_bytes: ws_before,
+                    trimmed: false,
+                    detail: Some("dry_run".to_string()),
+                });
+                continue;
+            }
+
+            // SAFETY: Non-PPL, non-blocklisted background process; requires `PROCESS_SET_QUOTA` + limited query.
+            let raw_trim = unsafe {
+                OpenProcess(
+                    PROCESS_SET_QUOTA | PROCESS_QUERY_LIMITED_INFORMATION,
+                    false,
+                    pid,
+                )
+            };
+            let Ok(raw_trim) = raw_trim else {
+                failed_count += 1;
+                candidates.push(IdleTrimCandidate {
+                    pid,
+                    name,
+                    ws_before_bytes: ws_before,
+                    ws_after_bytes: ws_before,
+                    trimmed: false,
+                    detail: Some("open_process_denied".to_string()),
+                });
+                continue;
+            };
+            // SAFETY: `raw_trim` was returned by `OpenProcess`.
+            let Ok(th) = (unsafe { OwnedHandle::from_raw(raw_trim, "OpenProcess(idle_trim)") })
+            else {
+                failed_count += 1;
+                continue;
+            };
+
+            // SAFETY: `th` holds `PROCESS_SET_QUOTA | PROCESS_QUERY_LIMITED_INFORMATION`.
+            if unsafe { K32EmptyWorkingSet(th.raw()) }.as_bool() {
+                // SAFETY: `PROCESS_MEMORY_COUNTERS` is plain C data.
+                let mut after_pmc: PROCESS_MEMORY_COUNTERS = unsafe { zeroed() };
+                after_pmc.cb = size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+                // SAFETY: `th` holds query access and `after_pmc.cb` is exact.
+                let ws_after =
+                    if unsafe { GetProcessMemoryInfo(th.raw(), &mut after_pmc, after_pmc.cb) }
+                        .is_ok()
+                    {
+                        after_pmc.WorkingSetSize as u64
+                    } else {
+                        ws_before
+                    };
+                trimmed_count += 1;
+                bytes_reclaimed =
+                    bytes_reclaimed.saturating_add(ws_before.saturating_sub(ws_after));
+                candidates.push(IdleTrimCandidate {
+                    pid,
+                    name,
+                    ws_before_bytes: ws_before,
+                    ws_after_bytes: ws_after,
+                    trimmed: true,
+                    detail: None,
+                });
+            } else {
+                let err = std::io::Error::last_os_error();
+                failed_count += 1;
+                candidates.push(IdleTrimCandidate {
+                    pid,
+                    name,
+                    ws_before_bytes: ws_before,
+                    ws_after_bytes: ws_before,
+                    trimmed: false,
+                    detail: Some(err.to_string()),
+                });
+            }
+        }
+
+        Ok(IdleTrimReport {
+            dry_run: self.policy.dry_run,
+            hard_fault_gated: false,
+            hard_fault_delta,
+            foreground_pid,
+            scanned_pids: pids.len(),
+            trimmed_count,
+            skipped_protected,
+            skipped_below_threshold,
+            failed_count,
+            bytes_reclaimed,
+            candidates,
+        })
+    }
+}
+
+pub const MEMORY_MANAGEMENT_SUBKEY: &str =
+    r"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management";
+pub const PAGEFILE_BACKUP_SCHEMA_VERSION: u32 = 1;
+pub const MIN_SAFE_PAGEFILE_MB: u32 = 1024;
+pub const DEFAULT_PAGEFILE_PATH: &str = r"C:\pagefile.sys";
+
+struct OwnedRegKey(HKEY);
+
+impl Drop for OwnedRegKey {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            // SAFETY: `self.0` was opened by `RegOpenKeyExW` and is closed once on drop.
+            let _ = unsafe { RegCloseKey(self.0) };
+        }
+    }
+}
+
+/// Encodes a slice of strings into a Windows `REG_MULTI_SZ` UTF-16LE byte buffer.
+pub fn encode_reg_multi_sz(entries: &[String]) -> Vec<u8> {
+    let mut units: Vec<u16> = Vec::new();
+    for entry in entries {
+        if entry.is_empty() {
+            continue;
+        }
+        units.extend(entry.encode_utf16());
+        units.push(0);
+    }
+    units.push(0);
+    if units.len() == 1 {
+        // Empty REG_MULTI_SZ is represented by a single UTF-16 NUL terminator.
+    }
+    let mut bytes = Vec::with_capacity(units.len() * 2);
+    for u in units {
+        bytes.extend_from_slice(&u.to_le_bytes());
+    }
+    bytes
+}
+
+/// Decodes a Windows `REG_MULTI_SZ` UTF-16LE byte buffer into a list of non-empty strings.
+pub fn decode_reg_multi_sz(bytes: &[u8]) -> Vec<String> {
+    let units: Vec<u16> = bytes
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .collect();
+    let mut out = Vec::new();
+    for part in units.split(|&u| u == 0) {
+        if part.is_empty() {
+            continue;
+        }
+        out.push(String::from_utf16_lossy(part));
+    }
+    out
+}
+
+/// Validates and formats a `PagingFiles` entry (`C:\pagefile.sys <min_mb> <max_mb>`).
+pub fn format_paging_files_entry(
+    pagefile_path: &str,
+    min_mb: u32,
+    max_mb: u32,
+) -> MemResult<String> {
+    if min_mb < MIN_SAFE_PAGEFILE_MB {
+        return Err(MemError::InvalidPagefilePolicy {
+            reason: format!(
+                "min_mb ({min_mb}) must be >= {MIN_SAFE_PAGEFILE_MB} MiB for commit/crash safety"
+            ),
+        });
+    }
+    if max_mb < min_mb {
+        return Err(MemError::InvalidPagefilePolicy {
+            reason: format!("max_mb ({max_mb}) must be >= min_mb ({min_mb})"),
+        });
+    }
+    let trimmed = pagefile_path.trim();
+    if trimmed.is_empty() {
+        return Err(MemError::InvalidPagefilePolicy {
+            reason: "pagefile path cannot be empty".to_string(),
+        });
+    }
+    Ok(format!("{trimmed} {min_mb} {max_mb}"))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LivePagefileInfo {
+    pub path: String,
+    pub total_bytes: u64,
+    pub in_use_bytes: u64,
+    pub peak_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PagefileAuditReport {
+    pub live_pagefiles: Vec<LivePagefileInfo>,
+    pub paging_files_reg: Vec<String>,
+    pub existing_page_files_reg: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PagefileBackupManifest {
+    pub schema_version: u32,
+    pub paging_files: Vec<String>,
+    pub existing_page_files: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PagefileApplyReport {
+    pub dry_run: bool,
+    pub backup_path: String,
+    pub previous_paging_files: Vec<String>,
+    pub target_paging_files: Vec<String>,
+    pub reboot_required: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PagefileRestoreReport {
+    pub dry_run: bool,
+    pub backup_path: String,
+    pub restored_paging_files: Vec<String>,
+    pub reboot_required: bool,
+}
+
+struct PagefileEnumCtx {
+    page_size: u64,
+    files: Vec<LivePagefileInfo>,
+}
+
+unsafe extern "system" fn enum_pagefiles_cb(
+    pcontext: *mut c_void,
+    ppagefileinfo: *mut ENUM_PAGE_FILE_INFORMATION,
+    lpfilename: PCWSTR,
+) -> BOOL {
+    if pcontext.is_null() || ppagefileinfo.is_null() {
+        return BOOL(1);
+    }
+    // SAFETY: `pcontext` points to a live `PagefileEnumCtx` on the caller's stack.
+    let ctx = unsafe { &mut *(pcontext.cast::<PagefileEnumCtx>()) };
+    // SAFETY: `ppagefileinfo` is valid for the duration of this callback.
+    let info = unsafe { &*ppagefileinfo };
+    let path = if lpfilename.is_null() {
+        String::new()
+    } else {
+        // SAFETY: `lpfilename` is a valid NUL-terminated UTF-16 string from `EnumPageFilesW`.
+        unsafe { lpfilename.to_string().unwrap_or_default() }
+    };
+    let page_size = ctx.page_size;
+    ctx.files.push(LivePagefileInfo {
+        path,
+        total_bytes: (info.TotalSize as u64).saturating_mul(page_size),
+        in_use_bytes: (info.TotalInUse as u64).saturating_mul(page_size),
+        peak_bytes: (info.PeakUsage as u64).saturating_mul(page_size),
+    });
+    BOOL(1)
+}
+
+fn read_reg_multi_sz(hkey: HKEY, value_name: &str) -> MemResult<Vec<String>> {
+    let wide_name = to_wide_null(value_name);
+    let mut reg_type = REG_VALUE_TYPE::default();
+    let mut byte_len = 0u32;
+    // SAFETY: `hkey` is open with `KEY_QUERY_VALUE`; querying required byte length.
+    let status = unsafe {
+        RegQueryValueExW(
+            hkey,
+            PCWSTR(wide_name.as_ptr()),
+            None,
+            Some(&mut reg_type),
+            None,
+            Some(&mut byte_len),
+        )
+    };
+    if status == ERROR_FILE_NOT_FOUND {
+        return Ok(Vec::new());
+    }
+    status.ok()?;
+    if byte_len == 0 {
+        return Ok(Vec::new());
+    }
+
+    let mut buf = vec![0u8; byte_len as usize];
+    // SAFETY: `buf` has length `byte_len` and receives the registry value bytes.
+    unsafe {
+        RegQueryValueExW(
+            hkey,
+            PCWSTR(wide_name.as_ptr()),
+            None,
+            Some(&mut reg_type),
+            Some(buf.as_mut_ptr()),
+            Some(&mut byte_len),
+        )
+    }
+    .ok()?;
+
+    Ok(decode_reg_multi_sz(&buf[..(byte_len as usize).min(buf.len())]))
+}
+
+fn write_reg_multi_sz(hkey: HKEY, value_name: &str, entries: &[String]) -> MemResult<()> {
+    let wide_name = to_wide_null(value_name);
+    let bytes = encode_reg_multi_sz(entries);
+    // SAFETY: `hkey` is open with `KEY_SET_VALUE` and `bytes` is a valid `REG_MULTI_SZ` buffer.
+    unsafe { RegSetValueExW(hkey, PCWSTR(wide_name.as_ptr()), 0, REG_MULTI_SZ, Some(&bytes)) }
+        .ok()?;
+    Ok(())
+}
+
+pub fn save_pagefile_backup(path: &Path, manifest: &PagefileBackupManifest) -> MemResult<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let json = serde_json::to_string_pretty(manifest)?;
+    std::fs::write(path, json)?;
+    Ok(())
+}
+
+pub fn load_pagefile_backup(path: &Path) -> MemResult<PagefileBackupManifest> {
+    let raw = std::fs::read_to_string(path)?;
+    let manifest: PagefileBackupManifest = serde_json::from_str(&raw)?;
+    if manifest.schema_version != PAGEFILE_BACKUP_SCHEMA_VERSION {
+        return Err(MemError::UnsupportedBackupSchema {
+            found: manifest.schema_version,
+            expected: PAGEFILE_BACKUP_SCHEMA_VERSION,
+        });
+    }
+    Ok(manifest)
+}
+
+/// Reversible pagefile auditor and clamp manager (`EnumPageFilesW` + `PagingFiles` `REG_MULTI_SZ`).
+pub struct PagefileGuard;
+
+impl PagefileGuard {
+    /// Audits live pagefiles via `EnumPageFilesW` and reads `PagingFiles` / `ExistingPageFiles`.
+    pub fn audit() -> MemResult<PagefileAuditReport> {
+        let mut ctx = PagefileEnumCtx {
+            page_size: system_page_size() as u64,
+            files: Vec::new(),
+        };
+        // SAFETY: `enum_pagefiles_cb` matches `PENUM_PAGE_FILE_CALLBACKW` and `ctx` lives for the call.
+        unsafe {
+            EnumPageFilesW(
+                Some(enum_pagefiles_cb),
+                (&mut ctx as *mut PagefileEnumCtx).cast::<c_void>(),
+            )
+        }?;
+
+        let subkey = to_wide_null(MEMORY_MANAGEMENT_SUBKEY);
+        let mut raw_key = HKEY::default();
+        // SAFETY: Opening `HKLM\...\Memory Management` read-only.
+        unsafe {
+            RegOpenKeyExW(
+                HKEY_LOCAL_MACHINE,
+                PCWSTR(subkey.as_ptr()),
+                0,
+                KEY_QUERY_VALUE,
+                &mut raw_key,
+            )
+        }
+        .ok()?;
+        let key = OwnedRegKey(raw_key);
+
+        let paging_files_reg = read_reg_multi_sz(key.0, "PagingFiles")?;
+        let existing_page_files_reg = read_reg_multi_sz(key.0, "ExistingPageFiles")?;
+
+        Ok(PagefileAuditReport {
+            live_pagefiles: ctx.files,
+            paging_files_reg,
+            existing_page_files_reg,
+        })
+    }
+
+    /// Backs up original `PagingFiles` + `ExistingPageFiles` and applies `C:\pagefile.sys <min_mb> <max_mb>`.
+    pub fn apply(
+        min_mb: u32,
+        max_mb: u32,
+        backup_path: &Path,
+        apply: bool,
+    ) -> MemResult<PagefileApplyReport> {
+        let entry = format_paging_files_entry(DEFAULT_PAGEFILE_PATH, min_mb, max_mb)?;
+        let target_paging_files = vec![entry];
+        let audit = Self::audit()?;
+
+        if apply {
+            if !backup_path.exists() {
+                let manifest = PagefileBackupManifest {
+                    schema_version: PAGEFILE_BACKUP_SCHEMA_VERSION,
+                    paging_files: audit.paging_files_reg.clone(),
+                    existing_page_files: audit.existing_page_files_reg.clone(),
+                };
+                save_pagefile_backup(backup_path, &manifest)?;
+            }
+
+            let subkey = to_wide_null(MEMORY_MANAGEMENT_SUBKEY);
+            let mut raw_key = HKEY::default();
+            // SAFETY: Opening `HKLM\...\Memory Management` with write access to update `PagingFiles`.
+            unsafe {
+                RegOpenKeyExW(
+                    HKEY_LOCAL_MACHINE,
+                    PCWSTR(subkey.as_ptr()),
+                    0,
+                    KEY_SET_VALUE,
+                    &mut raw_key,
+                )
+            }
+            .ok()?;
+            let key = OwnedRegKey(raw_key);
+            write_reg_multi_sz(key.0, "PagingFiles", &target_paging_files)?;
+        }
+
+        Ok(PagefileApplyReport {
+            dry_run: !apply,
+            backup_path: backup_path.display().to_string(),
+            previous_paging_files: audit.paging_files_reg,
+            target_paging_files,
+            reboot_required: apply,
+        })
+    }
+
+    /// Restores `PagingFiles` from a JSON backup manifest created by `apply`.
+    pub fn restore(backup_path: &Path, apply: bool) -> MemResult<PagefileRestoreReport> {
+        let manifest = load_pagefile_backup(backup_path)?;
+
+        if apply {
+            let subkey = to_wide_null(MEMORY_MANAGEMENT_SUBKEY);
+            let mut raw_key = HKEY::default();
+            // SAFETY: Opening `HKLM\...\Memory Management` with write access to restore `PagingFiles`.
+            unsafe {
+                RegOpenKeyExW(
+                    HKEY_LOCAL_MACHINE,
+                    PCWSTR(subkey.as_ptr()),
+                    0,
+                    KEY_SET_VALUE,
+                    &mut raw_key,
+                )
+            }
+            .ok()?;
+            let key = OwnedRegKey(raw_key);
+            write_reg_multi_sz(key.0, "PagingFiles", &manifest.paging_files)?;
+        }
+
+        Ok(PagefileRestoreReport {
+            dry_run: !apply,
+            backup_path: backup_path.display().to_string(),
+            restored_paging_files: manifest.paging_files,
+            reboot_required: apply,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1119,5 +1821,110 @@ mod tests {
             }
             Err(e) => panic!("unexpected child WorkingSetGuard error: {e}"),
         }
+    }
+
+    #[test]
+    fn idle_trimmer_blocklist_and_foreground_skip() {
+        let self_pid = 4242;
+        let fg_pid = Some(9001);
+
+        // System PIDs, self PID, and foreground PID must always be skipped.
+        assert!(is_idle_trim_skipped(0, self_pid, fg_pid, "notepad.exe"));
+        assert!(is_idle_trim_skipped(4, self_pid, fg_pid, "System"));
+        assert!(is_idle_trim_skipped(self_pid, self_pid, fg_pid, "win-mem.exe"));
+        assert!(is_idle_trim_skipped(9001, self_pid, fg_pid, "notepad.exe"));
+
+        // Protected / critical processes must always be skipped (case-insensitive).
+        for critical in [
+            "MsMpEng.exe",
+            "dwm.exe",
+            "CSRSS.EXE",
+            "lsass.exe",
+            "wininit.exe",
+            "services.exe",
+            "audiodg.exe",
+            "WinTurboIndex",
+            "WinTurboIndex.exe",
+            "ntfs-index.exe",
+        ] {
+            assert!(
+                is_idle_trim_skipped(1234, self_pid, fg_pid, critical),
+                "expected `{critical}` to be skipped"
+            );
+        }
+
+        // Ordinary background process is eligible.
+        assert!(!is_idle_trim_skipped(1234, self_pid, fg_pid, "notepad.exe"));
+
+        // Hard-fault gate skips trimming when page_read_delta > max_hard_fault_delta.
+        let trimmer = IdleTrimmer::new(IdleTrimPolicy {
+            min_ws_bytes: 32 * 1024 * 1024,
+            max_hard_fault_delta: 200,
+            dry_run: true,
+        });
+        assert!(trimmer.is_high_hard_fault_activity(Some(HardFaultDelta {
+            page_read_delta: 201,
+            page_read_io_delta: 50,
+            page_fault_delta: 500,
+        })));
+        assert!(!trimmer.is_high_hard_fault_activity(Some(HardFaultDelta {
+            page_read_delta: 200,
+            page_read_io_delta: 50,
+            page_fault_delta: 500,
+        })));
+    }
+
+    #[test]
+    fn idle_trimmer_dry_run_smoke() {
+        let mut trimmer = IdleTrimmer::new(IdleTrimPolicy {
+            min_ws_bytes: 32 * 1024 * 1024,
+            max_hard_fault_delta: u32::MAX,
+            dry_run: true,
+        });
+        let report = trimmer.trim_if_safe().expect("dry-run idle trim");
+        assert!(report.dry_run);
+        assert_eq!(report.trimmed_count, 0);
+        assert!(report.scanned_pids > 0);
+    }
+
+    #[test]
+    fn pagefile_guard_formatting_multisz_and_manifest_roundtrip() {
+        // Formatting & safety floor enforcement
+        assert!(format_paging_files_entry(DEFAULT_PAGEFILE_PATH, 512, 2048).is_err());
+        assert!(format_paging_files_entry(DEFAULT_PAGEFILE_PATH, 2048, 1024).is_err());
+        let formatted =
+            format_paging_files_entry(DEFAULT_PAGEFILE_PATH, 1024, 2048).expect("valid clamp");
+        assert_eq!(formatted, r"C:\pagefile.sys 1024 2048");
+
+        // REG_MULTI_SZ roundtrip
+        let entries = vec![
+            r"C:\pagefile.sys 1024 2048".to_string(),
+            r"D:\pagefile.sys 1024 1024".to_string(),
+        ];
+        let encoded = encode_reg_multi_sz(&entries);
+        assert_eq!(decode_reg_multi_sz(&encoded), entries);
+        assert!(decode_reg_multi_sz(&encode_reg_multi_sz(&[])).is_empty());
+
+        // JSON backup manifest roundtrip
+        let tmp = std::env::temp_dir().join(format!(
+            "win_mem_pagefile_backup_{}.json",
+            std::process::id()
+        ));
+        let manifest = PagefileBackupManifest {
+            schema_version: PAGEFILE_BACKUP_SCHEMA_VERSION,
+            paging_files: vec![r"?:\pagefile.sys".to_string()],
+            existing_page_files: vec![r"\??\C:\pagefile.sys".to_string()],
+        };
+        save_pagefile_backup(&tmp, &manifest).expect("save pagefile backup");
+        let loaded = load_pagefile_backup(&tmp).expect("load pagefile backup");
+        let _ = std::fs::remove_file(&tmp);
+        assert_eq!(loaded, manifest);
+
+        // Live read-only audit smoke test
+        let audit = PagefileGuard::audit().expect("EnumPageFilesW + PagingFiles audit");
+        assert!(
+            !audit.paging_files_reg.is_empty() || !audit.live_pagefiles.is_empty(),
+            "expected at least one configured or live pagefile"
+        );
     }
 }

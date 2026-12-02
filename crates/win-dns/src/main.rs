@@ -12,8 +12,9 @@ use std::time::{Duration, Instant};
 
 use clap::{Parser, Subcommand};
 use win_dns::{
-    inspect_active_sockets, resolve_domain, resolve_domain_doh, run_self_benchmark,
-    serve_udp_proxy, BlockCheckReport, BlocklistTrie, DnsCache, DnsCacheConfig, ProxyConfig,
+    inspect_active_sockets, resolve_domain, resolve_domain_doh, resolve_mdns_local,
+    run_self_benchmark, serve_udp_proxy, BlockCheckReport, BlocklistTrie, DnsCache, DnsCacheConfig,
+    MdnsCache, ProxyConfig,
 };
 
 #[derive(Debug, Parser)]
@@ -147,6 +148,18 @@ enum Command {
         #[arg(long, default_value_t = 15)]
         top: usize,
 
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Resolve a .local hostname via RFC 6762 multicast DNS (224.0.0.251:5353)
+    MdnsResolve {
+        /// Hostname to query (e.g. Freebox-Server.local)
+        domain: String,
+        /// Query timeout in milliseconds
+        #[arg(long, default_value_t = 1200)]
+        timeout_ms: u64,
+        /// Emit structured JSON output
         #[arg(long)]
         json: bool,
     },
@@ -392,5 +405,40 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Command::MdnsResolve {
+            domain,
+            timeout_ms,
+            json,
+        } => {
+            let cache = MdnsCache::new();
+            match resolve_mdns_local(
+                &domain,
+                Duration::from_millis(timeout_ms.clamp(50, 10_000)),
+                Some(&cache),
+            ) {
+                Ok(res) => {
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&res).unwrap_or_default());
+                    } else {
+                        println!(
+                            "{} ips={} cache_hit={} elapsed={:.2}ms",
+                            res.domain,
+                            if res.ips.is_empty() {
+                                "<none>".to_string()
+                            } else {
+                                res.ips.join(", ")
+                            },
+                            res.cache_hit,
+                            res.elapsed_ms
+                        );
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("win-dns mdns-resolve error: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
     }
 }

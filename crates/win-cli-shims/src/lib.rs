@@ -24,6 +24,7 @@ use win_cleaner::{
     RemoveOptions,
 };
 use win_compress::{pack, unpack, CompressError, PackOptions};
+use win_dns::{inspect_active_sockets, DnsError, SocketEntry, SocketTableReport};
 use win_safe::{collect_self_metrics, WinError};
 use win_telemetry::{
     capture_snapshot, install_ctrl_handler, run_tui, OwnedPdhQuery, SortColumn, TelemetryError,
@@ -77,6 +78,9 @@ pub enum ShimError {
 
     #[error(transparent)]
     Telemetry(#[from] TelemetryError),
+
+    #[error(transparent)]
+    Dns(#[from] DnsError),
 
     #[error("Invalid argument: {0}")]
     InvalidArgument(String),
@@ -787,6 +791,19 @@ pub enum Commands {
         #[arg(long)]
         json: bool,
     },
+
+    /// Fast IpHelper TCP/UDP active sockets & owning-process summary (replaces slow netstat.exe).
+    Netstat {
+        /// Filter by connection state.
+        #[arg(long, value_enum, default_value_t = NetstatStateFilter::All)]
+        state: NetstatStateFilter,
+        /// Maximum sockets/processes to display (0 = unlimited).
+        #[arg(long, default_value_t = 25)]
+        top: usize,
+        /// Emit structured JSON output.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 pub fn run_from_args<I, S>(args: I) -> ShimResult<()>
@@ -972,7 +989,87 @@ where
             max_depth,
             json,
         } => cmd_du(&path, max_depth, json),
+        Commands::Netstat { state, top, json } => cmd_netstat(state, top, json),
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NetstatStateFilter {
+    Listening,
+    Established,
+    All,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NetstatReport {
+    pub state_filter: NetstatStateFilter,
+    pub total_tcp: usize,
+    pub total_udp: usize,
+    pub matched_sockets: usize,
+    pub elapsed_ms: f64,
+    pub top_processes: Vec<win_dns::ProcessSocketSummary>,
+    pub sockets: Vec<SocketEntry>,
+}
+
+pub fn query_netstat(state: NetstatStateFilter, top: usize) -> ShimResult<NetstatReport> {
+    let t0 = Instant::now();
+    let table: SocketTableReport = inspect_active_sockets(if top == 0 { 15 } else { top })?;
+    let mut filtered: Vec<SocketEntry> = table
+        .sockets
+        .into_iter()
+        .filter(|s| match state {
+            NetstatStateFilter::All => true,
+            NetstatStateFilter::Listening => s.state.as_deref() == Some("LISTEN"),
+            NetstatStateFilter::Established => s.state.as_deref() == Some("ESTABLISHED"),
+        })
+        .collect();
+    let matched_sockets = filtered.len();
+    if top > 0 && filtered.len() > top {
+        filtered.truncate(top);
+    }
+    Ok(NetstatReport {
+        state_filter: state,
+        total_tcp: table.total_tcp,
+        total_udp: table.total_udp,
+        matched_sockets,
+        elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        top_processes: table.top_processes,
+        sockets: filtered,
+    })
+}
+
+fn cmd_netstat(state: NetstatStateFilter, top: usize, json: bool) -> ShimResult<()> {
+    let report = query_netstat(state, top)?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!(
+            "tcp={} udp={} matched={} elapsed={:.2} ms",
+            report.total_tcp, report.total_udp, report.matched_sockets, report.elapsed_ms,
+        );
+        println!(
+            "{:<6} {:<24} {:<24} {:<12} {:>7} PROCESS",
+            "PROTO", "LOCAL", "REMOTE", "STATE", "PID"
+        );
+        for s in &report.sockets {
+            let local = format!("{}:{}", s.local_addr, s.local_port);
+            let remote = match (&s.remote_addr, s.remote_port) {
+                (Some(addr), Some(port)) => format!("{addr}:{port}"),
+                _ => "*:*".to_owned(),
+            };
+            println!(
+                "{:<6} {:<24} {:<24} {:<12} {:>7} {}",
+                s.protocol,
+                local.chars().take(24).collect::<String>(),
+                remote.chars().take(24).collect::<String>(),
+                s.state.as_deref().unwrap_or("-"),
+                s.pid,
+                s.process_name,
+            );
+        }
+    }
+    Ok(())
 }
 
 fn cmd_hash(path: &Path, algo: HashAlgo, threads: Option<usize>, json: bool) -> ShimResult<()> {
@@ -2286,5 +2383,18 @@ mod tests {
             .find(|e| e.path == deep_str)
             .expect("deep entry");
         assert_eq!(deep_entry.bytes, 2048);
+    }
+
+    #[test]
+    fn netstat_enumerates_and_filters_sockets() {
+        let all = query_netstat(NetstatStateFilter::All, 15).expect("netstat all");
+        assert!(all.total_tcp + all.total_udp > 0);
+        assert!(all.sockets.len() <= 15);
+
+        let listening = query_netstat(NetstatStateFilter::Listening, 25).expect("netstat listen");
+        assert!(listening
+            .sockets
+            .iter()
+            .all(|s| s.state.as_deref() == Some("LISTEN")));
     }
 }

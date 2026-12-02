@@ -3,6 +3,7 @@
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -13,8 +14,9 @@ use windows::Win32::System::Console::{
     SetConsoleCtrlHandler, CTRL_BREAK_EVENT, CTRL_CLOSE_EVENT, CTRL_C_EVENT,
 };
 use win_mem::{
-    query_memory_pressure, query_system_performance, MemError, StandbyPurgeController,
-    StandbyPurgePolicy, SystemMemoryListCommand, WorkingSetGuard,
+    query_memory_pressure, query_system_performance, IdleTrimPolicy, IdleTrimmer, MemError,
+    PagefileGuard, StandbyPurgeController, StandbyPurgePolicy, SystemMemoryListCommand,
+    WorkingSetGuard,
 };
 
 static PROTECT_STOP_FLAG: AtomicBool = AtomicBool::new(false);
@@ -90,6 +92,15 @@ enum Command {
         /// Require at least <delta> PageReadCount hard-fault pages between ticks before purging
         #[arg(long)]
         min_hard_faults: Option<u32>,
+        /// Also trim idle background non-PPL working sets when hard-fault paging is low
+        #[arg(long)]
+        trim_idle_ws: bool,
+        /// Minimum working set (MiB) required before trimming a background process
+        #[arg(long, default_value_t = 32)]
+        trim_min_ws_mb: u64,
+        /// Skip idle working-set trimming when tick PageReadCount delta exceeds this threshold
+        #[arg(long, default_value_t = 200)]
+        trim_max_hard_faults: u32,
         #[arg(long)]
         max_ticks: Option<u64>,
         #[arg(long)]
@@ -97,12 +108,64 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Trim working sets of idle background non-PPL processes above a MiB threshold (hard-fault gated)
+    TrimIdle {
+        #[arg(long, default_value_t = 32)]
+        min_ws_mb: u64,
+        /// Skip trimming when system PageReadCount delta exceeds this threshold during sampling
+        #[arg(long, default_value_t = 200)]
+        max_hard_faults: u32,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Audit, clamp, or restore Windows pagefile sizing via EnumPageFilesW and PagingFiles registry
+    Pagefile {
+        #[command(subcommand)]
+        action: PagefileCommand,
+    },
     /// Apply a capped hard minimum working-set guard to a non-PPL PID, auto-releasing on Ctrl+C or timeout
     Protect {
         pid: u32,
         #[arg(long, default_value_t = 2)]
         duration_secs: u64,
         #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum PagefileCommand {
+    /// Inspect live pagefiles (EnumPageFilesW) and PagingFiles registry entries
+    Audit {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Clamp C:\pagefile.sys to <min-mb>..<max-mb> (dry-run by default unless --apply is passed)
+    Apply {
+        #[arg(long, default_value_t = 1024)]
+        min_mb: u32,
+        #[arg(long, default_value_t = 2048)]
+        max_mb: u32,
+        #[arg(long, default_value = "win-mem-pagefile-backup.json")]
+        backup: PathBuf,
+        #[arg(long, conflicts_with = "dry_run")]
+        apply: bool,
+        #[arg(long, conflicts_with = "apply")]
+        dry_run: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Restore original PagingFiles registry value from JSON backup manifest
+    Restore {
+        #[arg(long, default_value = "win-mem-pagefile-backup.json")]
+        backup: PathBuf,
+        #[arg(long, conflicts_with = "dry_run")]
+        apply: bool,
+        #[arg(long, conflicts_with = "apply")]
         dry_run: bool,
         #[arg(long)]
         json: bool,
@@ -215,6 +278,9 @@ fn main() -> ExitCode {
             full_standby,
             low_priority_only,
             min_hard_faults,
+            trim_idle_ws,
+            trim_min_ws_mb,
+            trim_max_hard_faults,
             max_ticks,
             dry_run,
             json,
@@ -228,26 +294,60 @@ fn main() -> ExitCode {
                 dry_run,
             };
             let mut ctrl = StandbyPurgeController::new(policy).with_min_hard_faults(min_hard_faults);
-            if min_hard_faults.is_some() {
+            let mut idle_trimmer = trim_idle_ws.then(|| {
+                IdleTrimmer::new(IdleTrimPolicy {
+                    min_ws_bytes: trim_min_ws_mb.saturating_mul(1024 * 1024),
+                    max_hard_fault_delta: trim_max_hard_faults,
+                    dry_run,
+                })
+            });
+            if min_hard_faults.is_some() || idle_trimmer.is_some() {
                 if let Ok(base) = query_system_performance() {
-                    ctrl.seed_performance_baseline(base);
+                    if min_hard_faults.is_some() {
+                        ctrl.seed_performance_baseline(base);
+                    }
+                    if let Some(trimmer) = idle_trimmer.as_mut() {
+                        trimmer.seed_performance_baseline(base);
+                    }
                 }
             }
             let mut ticks = 0u64;
             loop {
                 match ctrl.poll_and_purge_if_needed(false) {
                     Ok(out) => {
+                        let trim_out = idle_trimmer.as_mut().and_then(|t| t.trim_if_safe().ok());
                         if json {
-                            println!("{}", serde_json::to_string(&out).unwrap_or_default());
-                        } else if out.purged || (out.dry_run && out.under_pressure) {
-                            println!(
-                                "[tick {ticks}] purged={} dry_run={} fault_gated={} load={}% avail={:.0}MB",
-                                out.purged,
-                                out.dry_run,
-                                out.hard_fault_gated,
-                                out.before.memory_load_pct,
-                                format_mb(out.after.avail_phys_bytes),
-                            );
+                            if let Some(trim) = trim_out {
+                                let payload = serde_json::json!({
+                                    "standby": out,
+                                    "idle_trim": trim,
+                                });
+                                println!("{}", serde_json::to_string(&payload).unwrap_or_default());
+                            } else {
+                                println!("{}", serde_json::to_string(&out).unwrap_or_default());
+                            }
+                        } else {
+                            if out.purged || (out.dry_run && out.under_pressure) {
+                                println!(
+                                    "[tick {ticks}] purged={} dry_run={} fault_gated={} load={}% avail={:.0}MB",
+                                    out.purged,
+                                    out.dry_run,
+                                    out.hard_fault_gated,
+                                    out.before.memory_load_pct,
+                                    format_mb(out.after.avail_phys_bytes),
+                                );
+                            }
+                            if let Some(trim) = trim_out {
+                                if trim.trimmed_count > 0 || trim.hard_fault_gated {
+                                    println!(
+                                        "[tick {ticks}] idle_trim dry_run={} fault_gated={} trimmed={} reclaimed={:.1}MB",
+                                        trim.dry_run,
+                                        trim.hard_fault_gated,
+                                        trim.trimmed_count,
+                                        format_mb(trim.bytes_reclaimed),
+                                    );
+                                }
+                            }
                         }
                     }
                     Err(err) => {
@@ -265,6 +365,141 @@ fn main() -> ExitCode {
             }
             ExitCode::SUCCESS
         }
+        Command::TrimIdle {
+            min_ws_mb,
+            max_hard_faults,
+            dry_run,
+            json,
+        } => {
+            let mut trimmer = IdleTrimmer::new(IdleTrimPolicy {
+                min_ws_bytes: min_ws_mb.saturating_mul(1024 * 1024),
+                max_hard_fault_delta: max_hard_faults,
+                dry_run,
+            });
+            if let Ok(base) = query_system_performance() {
+                trimmer.seed_performance_baseline(base);
+                std::thread::sleep(Duration::from_millis(250));
+            }
+            match trimmer.trim_if_safe() {
+                Ok(report) => {
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&report).unwrap_or_default()
+                        );
+                    } else {
+                        println!(
+                            "dry_run={} fault_gated={} scanned={} trimmed={} candidates={} reclaimed={:.1}MB skipped_protected={} skipped_small={} failed={}",
+                            report.dry_run,
+                            report.hard_fault_gated,
+                            report.scanned_pids,
+                            report.trimmed_count,
+                            report.candidates.len(),
+                            format_mb(report.bytes_reclaimed),
+                            report.skipped_protected,
+                            report.skipped_below_threshold,
+                            report.failed_count,
+                        );
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("win-mem trim-idle error: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Command::Pagefile { action } => match action {
+            PagefileCommand::Audit { json } => match PagefileGuard::audit() {
+                Ok(report) => {
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&report).unwrap_or_default()
+                        );
+                    } else {
+                        println!("PagingFiles (registry): {:?}", report.paging_files_reg);
+                        println!(
+                            "ExistingPageFiles (registry): {:?}",
+                            report.existing_page_files_reg
+                        );
+                        for pf in &report.live_pagefiles {
+                            println!(
+                                "  live {} | total={:.0}MB in_use={:.0}MB peak={:.0}MB",
+                                pf.path,
+                                format_mb(pf.total_bytes),
+                                format_mb(pf.in_use_bytes),
+                                format_mb(pf.peak_bytes),
+                            );
+                        }
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("win-mem pagefile audit error: {err}");
+                    ExitCode::FAILURE
+                }
+            },
+            PagefileCommand::Apply {
+                min_mb,
+                max_mb,
+                backup,
+                apply,
+                dry_run: _,
+                json,
+            } => match PagefileGuard::apply(min_mb, max_mb, &backup, apply) {
+                Ok(report) => {
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&report).unwrap_or_default()
+                        );
+                    } else {
+                        let mode = if report.dry_run { "DRY-RUN" } else { "APPLIED" };
+                        println!(
+                            "[{mode}] PagingFiles {:?} -> {:?} | backup={} | reboot_required={}",
+                            report.previous_paging_files,
+                            report.target_paging_files,
+                            report.backup_path,
+                            report.reboot_required,
+                        );
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("win-mem pagefile apply error: {err}");
+                    ExitCode::FAILURE
+                }
+            },
+            PagefileCommand::Restore {
+                backup,
+                apply,
+                dry_run: _,
+                json,
+            } => match PagefileGuard::restore(&backup, apply) {
+                Ok(report) => {
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&report).unwrap_or_default()
+                        );
+                    } else {
+                        let mode = if report.dry_run { "DRY-RUN" } else { "RESTORED" };
+                        println!(
+                            "[{mode}] PagingFiles -> {:?} | backup={} | reboot_required={}",
+                            report.restored_paging_files,
+                            report.backup_path,
+                            report.reboot_required,
+                        );
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("win-mem pagefile restore error: {err}");
+                    ExitCode::FAILURE
+                }
+            },
+        },
         Command::Protect {
             pid,
             duration_secs,

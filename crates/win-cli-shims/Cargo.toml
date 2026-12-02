@@ -29,6 +29,7 @@ serde_json = { workspace = true }
 thiserror = { workspace = true }
 win-cleaner = { path = "../win-cleaner" }
 win-compress = { path = "../win-compress" }
+win-dns = { path = "../win-dns" }
 win-safe = { workspace = true }
 win-telemetry = { path = "../win-telemetry" }
 windows = { workspace = true, features = ["Win32_System_JobObjects"] }

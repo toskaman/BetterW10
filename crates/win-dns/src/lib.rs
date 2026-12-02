@@ -2,6 +2,7 @@
 
 pub mod blocklist;
 pub mod doh;
+pub mod mdns;
 
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -65,6 +66,7 @@ pub use doh::{
     parse_doh_url, prepare_doh_wire_query, race_doh_query, resolve_domain_doh, DohClient,
     DohEndpoint,
 };
+pub use mdns::{is_mdns_local_domain, resolve_mdns_local, MdnsCache, MdnsResolveResult};
 
 // ============================================================================
 // RFC 1035 Zero-Panic DNS Wire Parser & Rewriter

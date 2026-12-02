@@ -613,6 +613,48 @@ if ((Test-Path -LiteralPath $svcOptBackupPath) -and (Test-Path -LiteralPath $win
     }
 }
 
+$taskOptBackupPath = Join-Path $backupsDir "task-opt-backup.json"
+$winTaskOptExe = Join-Path $effectiveBinDir "win-task-opt.exe"
+if ((Test-Path -LiteralPath $taskOptBackupPath) -and (Test-Path -LiteralPath $winTaskOptExe)) {
+    if ($PSCmdlet.ShouldProcess($taskOptBackupPath, "Restore scheduled tasks via win-task-opt.exe")) {
+        $taskOut = & $winTaskOptExe restore --backup $taskOptBackupPath --apply 2>&1
+        if ($LASTEXITCODE -ne 0) {
+            Write-Warning "[TASK-OPT] win-task-opt restore returned exit ${LASTEXITCODE}: $taskOut"
+        }
+        else {
+            Write-Host "[TASK-OPT] Restored scheduled tasks from $taskOptBackupPath"
+        }
+    }
+}
+
+$werBackupPath = Join-Path $backupsDir "wer-backup.json"
+$winCrashGuardExe = Join-Path $effectiveBinDir "win-crash-guard.exe"
+if ((Test-Path -LiteralPath $werBackupPath) -and (Test-Path -LiteralPath $winCrashGuardExe)) {
+    if ($PSCmdlet.ShouldProcess($werBackupPath, "Restore WER LocalDumps via win-crash-guard.exe")) {
+        $werOut = & $winCrashGuardExe wer-restore --backup $werBackupPath --apply 2>&1
+        if ($LASTEXITCODE -ne 0) {
+            Write-Warning "[CRASH-GUARD] win-crash-guard wer-restore returned exit ${LASTEXITCODE}: $werOut"
+        }
+        else {
+            Write-Host "[CRASH-GUARD] Restored WER LocalDumps from $werBackupPath"
+        }
+    }
+}
+
+$pagefileBackupPath = Join-Path $backupsDir "pagefile-backup.json"
+$winMemExe = Join-Path $effectiveBinDir "win-mem.exe"
+if ((Test-Path -LiteralPath $pagefileBackupPath) -and (Test-Path -LiteralPath $winMemExe)) {
+    if ($PSCmdlet.ShouldProcess($pagefileBackupPath, "Restore PagingFiles registry via win-mem.exe")) {
+        $pfOut = & $winMemExe pagefile restore --backup $pagefileBackupPath --apply 2>&1
+        if ($LASTEXITCODE -ne 0) {
+            Write-Warning "[PAGEFILE] win-mem pagefile restore returned exit ${LASTEXITCODE}: $pfOut"
+        }
+        else {
+            Write-Host "[PAGEFILE] Restored PagingFiles from $pagefileBackupPath"
+        }
+    }
+}
+
 $warmTask = Get-ScheduledTask -TaskName "WinTurboStartupWarm" -ErrorAction SilentlyContinue
 if ($null -ne $warmTask) {
     if ($PSCmdlet.ShouldProcess("WinTurboStartupWarm", "Unregister startup warm scheduled task")) {

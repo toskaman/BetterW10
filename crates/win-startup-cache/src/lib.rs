@@ -9,7 +9,7 @@ use std::os::windows::io::FromRawHandle;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use memmap2::Mmap;
 use rayon::prelude::*;
@@ -29,7 +29,9 @@ use windows::Win32::Storage::FileSystem::{
     MOVEFILE_WRITE_THROUGH,
 };
 use windows::Win32::System::Memory::{PrefetchVirtualMemory, WIN32_MEMORY_RANGE_ENTRY};
-use windows::Win32::System::ProcessStatus::{EnumProcessModules, GetModuleFileNameExW};
+use windows::Win32::System::ProcessStatus::{
+    EnumProcessModules, EnumProcesses, GetModuleFileNameExW,
+};
 use windows::Win32::System::Threading::{
     GetCurrentProcess, OpenProcess, PROCESS_QUERY_INFORMATION, PROCESS_VM_READ,
 };
@@ -919,11 +921,24 @@ pub fn profile_directory_or_pe_with_options(
         }
     }
 
+    build_profile_from_candidates(
+        app_name,
+        candidates,
+        options.max_bytes,
+        options.chunk_bytes,
+    )
+}
+
+fn build_profile_from_candidates(
+    app_name: String,
+    candidates: FxHashMap<String, (u8, PathBuf, u64)>,
+    max_bytes: u64,
+    chunk_bytes: u64,
+) -> CacheResult<StartupProfile> {
     let mut ordered: Vec<(u8, PathBuf, u64)> = candidates.into_values().collect();
     ordered.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
 
-    let chunk_bytes = options.chunk_bytes.max(PAGE_SIZE as u64);
-    let max_bytes = options.max_bytes;
+    let chunk_bytes = chunk_bytes.max(PAGE_SIZE as u64);
     let mut entries = Vec::new();
     let mut total_bytes = 0u64;
 
@@ -961,6 +976,105 @@ pub fn profile_directory_or_pe_with_options(
         total_bytes,
         entries,
     })
+}
+
+#[inline]
+fn is_learnable_session_module(path: &Path) -> bool {
+    let lower = normalized_path_string(path).to_ascii_lowercase();
+    if lower.contains(r"\windows\winsxs\") || lower.contains(r"\temp\") {
+        return false;
+    }
+    is_pe_extension(path)
+        || extension_priority_tier(path).is_some()
+}
+
+fn enumerate_active_pids() -> CacheResult<Vec<u32>> {
+    let mut cap = 1024usize;
+    let mut pids = vec![0u32; cap];
+    let mut bytes_returned = 0u32;
+
+    loop {
+        let buf_bytes = u32::try_from(pids.len() * size_of::<u32>()).unwrap_or(u32::MAX);
+        // SAFETY: `pids` is writable for `buf_bytes` and `bytes_returned` is valid out storage.
+        unsafe { EnumProcesses(pids.as_mut_ptr(), buf_bytes, &mut bytes_returned) }
+            .map_err(|e| WinError::from_windows("EnumProcesses", e))?;
+        let count = (bytes_returned as usize) / size_of::<u32>();
+        if count < pids.len() || cap >= 32_768 {
+            pids.truncate(count.min(pids.len()));
+            break;
+        }
+        cap *= 2;
+        pids.resize(cap, 0);
+    }
+
+    Ok(pids.into_iter().filter(|&pid| pid > 4).collect())
+}
+
+/// Captures active non-system PE/module working paths across running processes over `duration`
+/// via `EnumProcesses` + `EnumProcessModules` and packs them into a bounded [`StartupProfile`].
+pub fn learn_active_session_modules(
+    duration: Duration,
+    max_bytes: u64,
+) -> CacheResult<StartupProfile> {
+    let mut candidates: FxHashMap<String, (u8, PathBuf, u64)> = FxHashMap::default();
+    let deadline = Instant::now() + duration;
+    let mut pass = 0usize;
+
+    loop {
+        if let Ok(pids) = enumerate_active_pids() {
+            for pid in pids {
+                let Ok(mods) = enumerate_process_modules(pid) else {
+                    continue;
+                };
+                for mpath in mods {
+                    if !is_learnable_session_module(&mpath) {
+                        continue;
+                    }
+                    let Ok(meta) = std::fs::metadata(&mpath) else {
+                        continue;
+                    };
+                    if !meta.is_file() || meta.len() == 0 {
+                        continue;
+                    }
+                    let norm = normalized_path_string(&mpath);
+                    let lower = norm.to_ascii_lowercase();
+                    // Prefer user-space executables/DLLs (tier 0-1) before System32/WinDir binaries (tier 2).
+                    let is_windows_dir = lower.contains(r"\windows\");
+                    let is_exe = mpath
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("exe"));
+                    let tier = match (is_windows_dir, is_exe) {
+                        (false, true) => 0,
+                        (false, false) => 1,
+                        (true, true) => 2,
+                        (true, false) => 3,
+                    };
+                    candidates
+                        .entry(lower)
+                        .and_modify(|existing| {
+                            if tier < existing.0 {
+                                existing.0 = tier;
+                            }
+                        })
+                        .or_insert_with(|| (tier, PathBuf::from(norm), meta.len()));
+                }
+            }
+        }
+
+        pass += 1;
+        if Instant::now() >= deadline || pass >= 60 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(250).min(deadline.saturating_duration_since(Instant::now())));
+    }
+
+    build_profile_from_candidates(
+        "active-session".to_owned(),
+        candidates,
+        max_bytes,
+        DEFAULT_CHUNK_BYTES,
+    )
 }
 
 // ============================================================================
@@ -1596,5 +1710,28 @@ mod tests {
         assert_eq!(report.pages_touched, 1024);
         assert!(report.cold_touch_ms >= 0.0);
         assert!(report.warm_touch_ms >= 0.0);
+    }
+
+    #[test]
+    fn learn_active_session_modules_filters_winsxs_and_respects_budget() {
+        assert!(!is_learnable_session_module(Path::new(
+            r"C:\Windows\WinSxS\amd64_foo\bar.dll"
+        )));
+        assert!(is_learnable_session_module(Path::new(
+            r"C:\win-turbo\bin\wt.exe"
+        )));
+
+        let max_bytes = 8 * 1024 * 1024;
+        let prof = learn_active_session_modules(Duration::from_millis(50), max_bytes)
+            .expect("learn_active_session_modules failed");
+        assert_eq!(prof.app_name, "active-session");
+        assert!(!prof.entries.is_empty());
+        assert!(prof.total_bytes <= max_bytes);
+        assert!(
+            prof.entries
+                .iter()
+                .all(|e| !e.path.to_ascii_lowercase().contains(r"\windows\winsxs\")),
+            "WinSxS path leaked into learned profile"
+        );
     }
 }

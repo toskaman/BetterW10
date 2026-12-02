@@ -254,7 +254,7 @@ impl NtfsIndex {
             attributes: Vec::with_capacity(capacity),
             alive: Vec::with_capacity(capacity),
             names_pool: String::with_capacity(capacity.saturating_mul(24)),
-            names_lower_pool: String::with_capacity(capacity.saturating_mul(24)),
+            names_lower_pool: String::new(),
             frn_to_slot: FxHashMap::with_capacity_and_hasher(capacity, FxBuildHasher),
             free_slots: Vec::new(),
         }
@@ -347,13 +347,6 @@ impl NtfsIndex {
     fn append_name(&mut self, name: &str) -> (u32, u16) {
         let offset = self.names_pool.len() as u32;
         self.names_pool.push_str(name);
-
-        let start = self.names_lower_pool.len();
-        self.names_lower_pool.push_str(name);
-        // SAFETY: `make_ascii_lowercase` ne modifie que les octets ASCII `0x41..=0x5A`, ce qui préserve toujours UTF-8.
-        let slice = unsafe { self.names_lower_pool.as_bytes_mut() };
-        slice[start..].make_ascii_lowercase();
-
         (offset, name.len() as u16)
     }
 
@@ -364,11 +357,55 @@ impl NtfsIndex {
         &self.names_pool[start..end]
     }
 
+    #[allow(dead_code)]
     #[inline]
     fn slot_name_lower(&self, idx: usize) -> &str {
         let start = self.name_offsets[idx] as usize;
         let end = start + usize::from(self.name_lens[idx]);
-        &self.names_lower_pool[start..end]
+        if end <= self.names_lower_pool.len() {
+            &self.names_lower_pool[start..end]
+        } else {
+            &self.names_pool[start..end]
+        }
+    }
+
+    #[inline]
+    fn find_ascii_case_insensitive(hay: &[u8], needle_lower: &[u8]) -> Option<usize> {
+        let nlen = needle_lower.len();
+        if nlen == 0 {
+            return Some(0);
+        }
+        if hay.len() < nlen {
+            return None;
+        }
+
+        let b0 = needle_lower[0];
+        let b0_upper = b0.to_ascii_uppercase();
+        if nlen == 1 {
+            return if b0 == b0_upper {
+                memchr::memchr(b0, hay)
+            } else {
+                memchr::memchr2(b0, b0_upper, hay)
+            };
+        }
+
+        let tail = &needle_lower[1..];
+        let max_start = hay.len() - nlen;
+        let mut offset = 0usize;
+        while offset <= max_start {
+            let search = &hay[offset..=max_start];
+            let rel = if b0 == b0_upper {
+                memchr::memchr(b0, search)?
+            } else {
+                memchr::memchr2(b0, b0_upper, search)?
+            };
+            let pos = offset + rel;
+            if hay[pos + 1..pos + nlen].eq_ignore_ascii_case(tail) {
+                return Some(pos);
+            }
+            offset = pos + 1;
+        }
+        None
     }
 
     #[inline]
@@ -464,15 +501,30 @@ impl NtfsIndex {
 
         if pattern.is_ascii() {
             let needle = pattern.to_ascii_lowercase();
-            let finder = memmem::Finder::new(needle.as_bytes());
+            let needle_bytes = needle.as_bytes();
+            let has_alpha = needle_bytes.iter().any(u8::is_ascii_alphabetic);
+            let finder = (!has_alpha).then(|| memmem::Finder::new(needle_bytes));
             for idx in 0..self.frns.len() {
                 if !self.alive[idx] {
                     continue;
                 }
-                let hay = self.slot_name_lower(idx).as_bytes();
-                if let Some(pos) = finder.find(hay) {
-                    let key = compute_rank_key(hay.len(), needle.len(), pos);
-                    push_top_candidate(&mut heap, (key, idx), candidate_cap);
+                let name = self.slot_name(idx);
+                if name.is_ascii() {
+                    let hay = name.as_bytes();
+                    let found = match &finder {
+                        Some(f) => f.find(hay),
+                        None => Self::find_ascii_case_insensitive(hay, needle_bytes),
+                    };
+                    if let Some(pos) = found {
+                        let key = compute_rank_key(hay.len(), needle_bytes.len(), pos);
+                        push_top_candidate(&mut heap, (key, idx), candidate_cap);
+                    }
+                } else {
+                    let lowered = name.to_lowercase();
+                    if let Some(pos) = lowered.find(&needle) {
+                        let key = compute_rank_key(lowered.len(), needle.len(), pos);
+                        push_top_candidate(&mut heap, (key, idx), candidate_cap);
+                    }
                 }
             }
         } else {
@@ -553,6 +605,7 @@ impl NtfsIndex {
         self.attributes.shrink_to_fit();
         self.alive.shrink_to_fit();
         self.names_pool.shrink_to_fit();
+        self.names_lower_pool.clear();
         self.names_lower_pool.shrink_to_fit();
         self.frn_to_slot.shrink_to_fit();
         self.free_slots.shrink_to_fit();

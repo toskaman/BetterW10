@@ -5,13 +5,13 @@ static GLOBAL: win_safe::MiMalloc = win_safe::MiMalloc;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use clap::{Parser, Subcommand};
 use rustc_hash::FxHashSet;
 use win_startup_cache::{
-    load_profile, profile_directory_or_pe, run_bench, save_profile, warm_profile,
-    ProfileBuildSummary,
+    learn_active_session_modules, load_profile, profile_directory_or_pe, run_bench, save_profile,
+    warm_profile, ProfileBuildSummary,
 };
 
 #[derive(Debug, Parser)]
@@ -63,6 +63,21 @@ enum Command {
         #[arg(long, default_value_t = 16)]
         size_mb: u64,
         /// Output structured JSON report
+        #[arg(long)]
+        json: bool,
+    },
+    /// Sample active session processes/DLLs via EnumProcessModules into a .wtprof startup cache
+    Learn {
+        /// Sampling duration in seconds (0 = single snapshot)
+        #[arg(long, default_value_t = 3)]
+        seconds: u64,
+        /// Output .wtprof path
+        #[arg(long, default_value = "session.wtprof")]
+        out: PathBuf,
+        /// Maximum profile size budget in MiB (0 = unlimited)
+        #[arg(long, default_value_t = 128)]
+        max_mb: u64,
+        /// Output structured JSON summary
         #[arg(long)]
         json: bool,
     },
@@ -197,5 +212,58 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Command::Learn {
+            seconds,
+            out,
+            max_mb,
+            json,
+        } => {
+            let t0 = Instant::now();
+            let max_bytes = max_mb.saturating_mul(1024 * 1024);
+            match learn_active_session_modules(Duration::from_secs(seconds.min(120)), max_bytes) {
+                Ok(prof) => {
+                    if let Err(err) = save_profile(&prof, &out) {
+                        eprintln!("error saving learned profile: {err}");
+                        return ExitCode::FAILURE;
+                    }
+                    let unique_files = prof
+                        .entries
+                        .iter()
+                        .map(|e| e.path.as_str())
+                        .collect::<FxHashSet<_>>()
+                        .len();
+                    let summary = ProfileBuildSummary {
+                        app_name: prof.app_name,
+                        profile_path: out.display().to_string(),
+                        entry_count: prof.entries.len(),
+                        unique_files,
+                        total_bytes: prof.total_bytes,
+                        created_utc: prof.created_utc,
+                        elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                    };
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&summary).unwrap_or_default()
+                        );
+                    } else {
+                        println!(
+                            "Learned '{}' -> {} ({} files, {} entries, {:.2} MiB) in {:.2} ms",
+                            summary.app_name,
+                            summary.profile_path,
+                            summary.unique_files,
+                            summary.entry_count,
+                            summary.total_bytes as f64 / (1024.0 * 1024.0),
+                            summary.elapsed_ms,
+                        );
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("error learning session profile: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
     }
 }

@@ -22,6 +22,9 @@ members = [
     "crates/win-io-boost",
     "crates/win-media-audit",
     "crates/win-svc-opt",
+    "crates/win-task-opt",
+    "crates/win-crash-guard",
+    "crates/win-cache-mgr",
     "tests-e2e",
 ]
 

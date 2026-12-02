@@ -434,7 +434,10 @@ if (-not [string]::IsNullOrWhiteSpace($SourceBinDir)) {
             "win-net.exe",
             "win-io-boost.exe",
             "win-media-audit.exe",
-            "win-svc-opt.exe"
+            "win-svc-opt.exe",
+            "win-task-opt.exe",
+            "win-crash-guard.exe",
+            "win-cache-mgr.exe"
         )) {
             $srcFile = Join-Path $resolvedSource $binName
             if (Test-Path -LiteralPath $srcFile) {
@@ -492,8 +495,8 @@ if ($EnableMem) {
         taskName    = "WinTurboMem"
         processName = "win-mem"
         exeName     = "win-mem.exe"
-        arguments   = "watch --threshold-pct 85 --threshold-mb 512 --min-hard-faults 200 --cooldown-secs 120"
-        description = "WinTurbo Standby List & Focus Working-Set Watch Daemon"
+        arguments   = "watch --threshold-pct 85 --threshold-mb 512 --min-hard-faults 200 --cooldown-secs 120 --trim-idle-ws"
+        description = "WinTurbo Standby List, Focus & Idle Working-Set Watch Daemon"
     })
 }
 
