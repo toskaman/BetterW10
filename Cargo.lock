@@ -1925,6 +1925,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "win-svc-opt"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "mimalloc",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "win-safe",
+ "windows",
+]
+
+[[package]]
 name = "win-telemetry"
 version = "0.1.0"
 dependencies = [
