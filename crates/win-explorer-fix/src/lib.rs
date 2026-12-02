@@ -1240,105 +1240,264 @@ fn scan_registry_tree_for_unc(
     }
 }
 
+/// Timeout DNS/LLMNR/NetBIOS par défaut lors du scan UNC (en millisecondes).
+pub const DEFAULT_DNS_TIMEOUT_MS: u64 = 1200;
+/// Timeout TCP:445 par défaut lors du scan UNC (en millisecondes).
+pub const DEFAULT_TCP_TIMEOUT_MS: u64 = 150;
+
+/// Phase terminale d'une sonde SMB (`ok`, `dns` ou `tcp`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProbePhase {
+    Ok,
+    Dns,
+    Tcp,
+}
+
+impl ProbePhase {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::Dns => "dns",
+            Self::Tcp => "tcp",
+        }
+    }
+}
+
 /// Résultat d'une sonde TCP (port 445 par défaut) sur un hôte SMB.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HostProbeResult {
     pub host: String,
     pub port: u16,
     pub reachable: bool,
+    pub probe_phase: ProbePhase,
+    pub dns_latency_ms: f64,
+    pub tcp_latency_ms: f64,
     pub latency_ms: f64,
+    pub resolved_ips: Vec<String>,
     pub error: Option<String>,
 }
 
-/// Sonde un hôte TCP sur `port` avec un timeout strict (couvre à la fois DNS et TCP connect).
-pub fn probe_host_port(host: &str, port: u16, timeout: Duration) -> HostProbeResult {
-    let start = Instant::now();
+fn sort_socket_addrs_ipv4_first(addrs: &mut [SocketAddr]) {
+    addrs.sort_by_key(|a| !a.is_ipv4());
+}
+
+fn deduplicate_hosts_case_insensitive<'a>(
+    hosts: impl IntoIterator<Item = &'a str>,
+) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for host in hosts {
+        let key = host.to_ascii_lowercase();
+        if seen.insert(key) {
+            out.push(host.to_string());
+        }
+    }
+    out
+}
+
+fn connect_addrs_with_deadline(
+    addrs: &[SocketAddr],
+    tcp_timeout: Duration,
+) -> std::result::Result<(), String> {
+    if addrs.is_empty() {
+        return Err("no socket addresses returned".to_string());
+    }
+
+    let deadline = Instant::now() + tcp_timeout;
+    let mut last_err = "no socket addresses connected".to_string();
+    let mut saw_timeout = false;
+
+    for (idx, addr) in addrs.iter().enumerate() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            saw_timeout = true;
+            break;
+        }
+        let remaining_addrs = u32::try_from(addrs.len() - idx).unwrap_or(u32::MAX);
+        let per_addr_budget = if remaining_addrs > 1 {
+            let min_slice = Duration::from_millis(25).min(remaining);
+            (remaining / remaining_addrs).max(min_slice)
+        } else {
+            remaining
+        };
+
+        match TcpStream::connect_timeout(addr, per_addr_budget) {
+            Ok(_) => return Ok(()),
+            Err(e) => {
+                if e.kind() == std::io::ErrorKind::TimedOut {
+                    saw_timeout = true;
+                }
+                last_err = format!("{addr}: {e}");
+            }
+        }
+    }
+
+    if saw_timeout {
+        Err(format!(
+            "TCP connect timed out after {} ms ({last_err})",
+            tcp_timeout.as_millis()
+        ))
+    } else {
+        Err(last_err)
+    }
+}
+
+/// Sonde un hôte TCP sur `port` en séparant le budget DNS (`dns_timeout`) du budget TCP (`tcp_timeout`).
+pub fn probe_host_port_with_timeouts(
+    host: &str,
+    port: u16,
+    dns_timeout: Duration,
+    tcp_timeout: Duration,
+) -> HostProbeResult {
+    let total_start = Instant::now();
 
     // Chemin rapide sans DNS si l'hôte est déjà une adresse IP.
     if let Ok(ip) = host.parse::<IpAddr>() {
         let addr = SocketAddr::new(ip, port);
-        return match TcpStream::connect_timeout(&addr, timeout) {
-            Ok(_) => HostProbeResult {
+        let tcp_start = Instant::now();
+        let outcome = connect_addrs_with_deadline(&[addr], tcp_timeout);
+        let tcp_ms = tcp_start.elapsed().as_secs_f64() * 1000.0;
+        let total_ms = total_start.elapsed().as_secs_f64() * 1000.0;
+        return match outcome {
+            Ok(()) => HostProbeResult {
                 host: host.to_string(),
                 port,
                 reachable: true,
-                latency_ms: start.elapsed().as_secs_f64() * 1000.0,
+                probe_phase: ProbePhase::Ok,
+                dns_latency_ms: 0.0,
+                tcp_latency_ms: tcp_ms,
+                latency_ms: total_ms,
+                resolved_ips: vec![ip.to_string()],
                 error: None,
             },
-            Err(e) => HostProbeResult {
+            Err(err) => HostProbeResult {
                 host: host.to_string(),
                 port,
                 reachable: false,
-                latency_ms: start.elapsed().as_secs_f64() * 1000.0,
-                error: Some(e.to_string()),
+                probe_phase: ProbePhase::Tcp,
+                dns_latency_ms: 0.0,
+                tcp_latency_ms: tcp_ms,
+                latency_ms: total_ms,
+                resolved_ips: vec![ip.to_string()],
+                error: Some(err),
             },
         };
     }
 
-    // Pour un nom d'hôte, isole `to_socket_addrs` + `connect_timeout` dans un thread
-    // afin qu'une résolution DNS/NetBIOS bloquée ne dépasse jamais `timeout`.
-    let (tx, rx) = mpsc::channel::<std::result::Result<(), String>>();
+    // Phase 1 : isole `to_socket_addrs` dans un thread dédié pour borner DNS/LLMNR/NetBIOS à `dns_timeout`.
+    let dns_start = Instant::now();
+    let (tx, rx) = mpsc::channel::<std::io::Result<Vec<SocketAddr>>>();
     let host_owned = host.to_string();
     thread::spawn(move || {
-        let resolved = (host_owned.as_str(), port).to_socket_addrs();
-        let outcome = match resolved {
-            Ok(addrs) => {
-                let mut last_err = "no socket addresses returned".to_string();
-                let mut connected = false;
-                for addr in addrs {
-                    match TcpStream::connect_timeout(&addr, timeout) {
-                        Ok(_) => {
-                            connected = true;
-                            break;
-                        }
-                        Err(e) => last_err = e.to_string(),
-                    }
-                }
-                if connected {
-                    Ok(())
-                } else {
-                    Err(last_err)
-                }
-            }
-            Err(e) => Err(format!("DNS resolve failed: {e}")),
-        };
-        let _ = tx.send(outcome);
+        let resolved = (host_owned.as_str(), port)
+            .to_socket_addrs()
+            .map(Iterator::collect);
+        let _ = tx.send(resolved);
     });
 
-    match rx.recv_timeout(timeout) {
-        Ok(Ok(())) => HostProbeResult {
+    let mut addrs = match rx.recv_timeout(dns_timeout) {
+        Ok(Ok(list)) if !list.is_empty() => list,
+        Ok(Ok(_)) => {
+            let dns_ms = dns_start.elapsed().as_secs_f64() * 1000.0;
+            return HostProbeResult {
+                host: host.to_string(),
+                port,
+                reachable: false,
+                probe_phase: ProbePhase::Dns,
+                dns_latency_ms: dns_ms,
+                tcp_latency_ms: 0.0,
+                latency_ms: total_start.elapsed().as_secs_f64() * 1000.0,
+                resolved_ips: Vec::new(),
+                error: Some("DNS resolve failed: no socket addresses returned".to_string()),
+            };
+        }
+        Ok(Err(e)) => {
+            let dns_ms = dns_start.elapsed().as_secs_f64() * 1000.0;
+            return HostProbeResult {
+                host: host.to_string(),
+                port,
+                reachable: false,
+                probe_phase: ProbePhase::Dns,
+                dns_latency_ms: dns_ms,
+                tcp_latency_ms: 0.0,
+                latency_ms: total_start.elapsed().as_secs_f64() * 1000.0,
+                resolved_ips: Vec::new(),
+                error: Some(format!("DNS resolve failed: {e}")),
+            };
+        }
+        Err(_) => {
+            let dns_ms = dns_start.elapsed().as_secs_f64() * 1000.0;
+            return HostProbeResult {
+                host: host.to_string(),
+                port,
+                reachable: false,
+                probe_phase: ProbePhase::Dns,
+                dns_latency_ms: dns_ms,
+                tcp_latency_ms: 0.0,
+                latency_ms: total_start.elapsed().as_secs_f64() * 1000.0,
+                resolved_ips: Vec::new(),
+                error: Some(format!(
+                    "DNS resolve timed out after {} ms",
+                    dns_timeout.as_millis()
+                )),
+            };
+        }
+    };
+
+    let dns_ms = dns_start.elapsed().as_secs_f64() * 1000.0;
+    sort_socket_addrs_ipv4_first(&mut addrs);
+    let mut resolved_ips = Vec::with_capacity(addrs.len());
+    for addr in &addrs {
+        let ip_str = addr.ip().to_string();
+        if !resolved_ips.contains(&ip_str) {
+            resolved_ips.push(ip_str);
+        }
+    }
+
+    // Phase 2 : connexion TCP bornée par la deadline globale `tcp_timeout`.
+    let tcp_start = Instant::now();
+    let outcome = connect_addrs_with_deadline(&addrs, tcp_timeout);
+    let tcp_ms = tcp_start.elapsed().as_secs_f64() * 1000.0;
+    let total_ms = total_start.elapsed().as_secs_f64() * 1000.0;
+
+    match outcome {
+        Ok(()) => HostProbeResult {
             host: host.to_string(),
             port,
             reachable: true,
-            latency_ms: start.elapsed().as_secs_f64() * 1000.0,
+            probe_phase: ProbePhase::Ok,
+            dns_latency_ms: dns_ms,
+            tcp_latency_ms: tcp_ms,
+            latency_ms: total_ms,
+            resolved_ips,
             error: None,
         },
-        Ok(Err(err)) => HostProbeResult {
+        Err(err) => HostProbeResult {
             host: host.to_string(),
             port,
             reachable: false,
-            latency_ms: start.elapsed().as_secs_f64() * 1000.0,
+            probe_phase: ProbePhase::Tcp,
+            dns_latency_ms: dns_ms,
+            tcp_latency_ms: tcp_ms,
+            latency_ms: total_ms,
+            resolved_ips,
             error: Some(err),
-        },
-        Err(_) => HostProbeResult {
-            host: host.to_string(),
-            port,
-            reachable: false,
-            latency_ms: start.elapsed().as_secs_f64() * 1000.0,
-            error: Some(format!(
-                "timed out after {} ms (DNS or TCP:{port})",
-                timeout.as_millis()
-            )),
         },
     }
 }
 
+/// Sonde un hôte TCP sur `port` avec un timeout unique (compatibilité ascendante).
+pub fn probe_host_port(host: &str, port: u16, timeout: Duration) -> HostProbeResult {
+    probe_host_port_with_timeouts(host, port, timeout, timeout)
+}
 
-/// Sonde plusieurs hôtes en parallèle sur `port` avec un timeout strict par hôte.
-pub fn probe_hosts_parallel(
+/// Sonde plusieurs hôtes en parallèle sur `port` avec budgets DNS et TCP distincts.
+pub fn probe_hosts_parallel_with_timeouts(
     hosts: &[String],
     port: u16,
-    timeout: Duration,
+    dns_timeout: Duration,
+    tcp_timeout: Duration,
 ) -> Vec<HostProbeResult> {
     if hosts.is_empty() {
         return Vec::new();
@@ -1346,12 +1505,25 @@ pub fn probe_hosts_parallel(
     let handles: Vec<_> = hosts
         .iter()
         .cloned()
-        .map(|host| thread::spawn(move || probe_host_port(&host, port, timeout)))
+        .map(|host| {
+            thread::spawn(move || {
+                probe_host_port_with_timeouts(&host, port, dns_timeout, tcp_timeout)
+            })
+        })
         .collect();
     handles
         .into_iter()
         .filter_map(|h| h.join().ok())
         .collect()
+}
+
+/// Sonde plusieurs hôtes en parallèle sur `port` avec un timeout unique par hôte.
+pub fn probe_hosts_parallel(
+    hosts: &[String],
+    port: u16,
+    timeout: Duration,
+) -> Vec<HostProbeResult> {
+    probe_hosts_parallel_with_timeouts(hosts, port, timeout, timeout)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1361,7 +1533,11 @@ pub struct DiscoveredUncShare {
     pub share: String,
     pub sources: Vec<String>,
     pub reachable: bool,
+    pub probe_phase: ProbePhase,
+    pub dns_latency_ms: f64,
+    pub tcp_latency_ms: f64,
     pub probe_latency_ms: f64,
+    pub resolved_ips: Vec<String>,
     pub probe_error: Option<String>,
 }
 
@@ -1372,12 +1548,14 @@ pub struct ShareScanReport {
     pub mapped_drives: Vec<MappedDriveEntry>,
     pub discovered_shares: Vec<DiscoveredUncShare>,
     pub dead_share_count: usize,
+    pub dns_timeout_ms: u64,
     pub probe_timeout_ms: u64,
 }
 
 /// Détecte sans appel COM bloquant les partages UNC présents dans Quick Access,
-/// `ComDlg32` et les lecteurs réseau `WNet`, puis sonde le port TCP 445 en parallèle.
-pub fn scan_shares(timeout_ms: u64) -> ShareScanReport {
+/// `ComDlg32` et les lecteurs réseau `WNet`, puis sonde le port TCP 445 en parallèle
+/// avec des timeouts DNS et TCP distincts.
+pub fn scan_shares_with_timeouts(dns_timeout_ms: u64, tcp_timeout_ms: u64) -> ShareScanReport {
     let mut unc_map: BTreeMap<UncTarget, BTreeSet<String>> = BTreeMap::new();
     let mut files_scanned = 0usize;
     let mut keys_scanned = 0usize;
@@ -1416,9 +1594,13 @@ pub fn scan_shares(timeout_ms: u64) -> ShareScanReport {
         }
     }
 
-    let unique_hosts: BTreeSet<String> = unc_map.keys().map(|u| u.host.clone()).collect();
-    let host_vec: Vec<String> = unique_hosts.into_iter().collect();
-    let probe_results = probe_hosts_parallel(&host_vec, 445, Duration::from_millis(timeout_ms.max(10)));
+    let host_vec = deduplicate_hosts_case_insensitive(unc_map.keys().map(|u| u.host.as_str()));
+    let probe_results = probe_hosts_parallel_with_timeouts(
+        &host_vec,
+        445,
+        Duration::from_millis(dns_timeout_ms.max(10)),
+        Duration::from_millis(tcp_timeout_ms.max(10)),
+    );
     let probe_by_host: BTreeMap<String, HostProbeResult> = probe_results
         .into_iter()
         .map(|p| (p.host.to_ascii_lowercase(), p))
@@ -1438,7 +1620,11 @@ pub fn scan_shares(timeout_ms: u64) -> ShareScanReport {
             share: unc.share,
             sources: sources.into_iter().collect(),
             reachable,
+            probe_phase: probe.map_or(ProbePhase::Dns, |p| p.probe_phase),
+            dns_latency_ms: probe.map_or(0.0, |p| p.dns_latency_ms),
+            tcp_latency_ms: probe.map_or(0.0, |p| p.tcp_latency_ms),
             probe_latency_ms: probe.map_or(0.0, |p| p.latency_ms),
+            resolved_ips: probe.map_or_else(Vec::new, |p| p.resolved_ips.clone()),
             probe_error: probe.and_then(|p| p.error.clone()),
         });
     }
@@ -1449,8 +1635,15 @@ pub fn scan_shares(timeout_ms: u64) -> ShareScanReport {
         mapped_drives,
         discovered_shares,
         dead_share_count,
-        probe_timeout_ms: timeout_ms,
+        dns_timeout_ms,
+        probe_timeout_ms: tcp_timeout_ms,
     }
+}
+
+/// Détecte sans appel COM bloquant les partages UNC présents dans Quick Access,
+/// `ComDlg32` et les lecteurs réseau `WNet`, puis sonde le port TCP 445 en parallèle.
+pub fn scan_shares(timeout_ms: u64) -> ShareScanReport {
+    scan_shares_with_timeouts(DEFAULT_DNS_TIMEOUT_MS, timeout_ms)
 }
 
 #[cfg(test)]
@@ -1531,9 +1724,101 @@ mod tests {
 
         let probe_ok = probe_host_port("127.0.0.1", live_port, Duration::from_millis(200));
         assert!(probe_ok.reachable);
+        assert_eq!(probe_ok.probe_phase, ProbePhase::Ok);
+        assert_eq!(probe_ok.resolved_ips, vec!["127.0.0.1".to_string()]);
+        assert!(probe_ok.error.is_none());
 
         drop(listener);
         let probe_closed = probe_host_port("127.0.0.1", live_port, Duration::from_millis(80));
         assert!(!probe_closed.reachable);
+        assert_eq!(probe_closed.probe_phase, ProbePhase::Tcp);
+        assert!(probe_closed.error.is_some());
+    }
+
+    #[test]
+    fn deduplicate_hosts_case_insensitive_collapses_mixed_case() {
+        let deduped = deduplicate_hosts_case_insensitive([
+            "FREEBOX_SERVER",
+            "Freebox_Server",
+            "192.168.1.254",
+            "freebox_server",
+        ]);
+        assert_eq!(deduped, vec!["FREEBOX_SERVER", "192.168.1.254"]);
+    }
+
+    #[test]
+    fn sort_socket_addrs_prefers_ipv4_over_ipv6() {
+        use std::net::{Ipv4Addr, Ipv6Addr};
+
+        let mut addrs = vec![
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 445),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 445),
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 445),
+        ];
+        sort_socket_addrs_ipv4_first(&mut addrs);
+        assert!(addrs[0].is_ipv4());
+        assert!(addrs[1].is_ipv6());
+        assert!(addrs[2].is_ipv6());
+    }
+
+    #[test]
+    fn connect_addrs_with_deadline_falls_back_to_live_addr() {
+        let dead_listener = TcpListener::bind("127.0.0.1:0").expect("bind dead port");
+        let dead_addr = dead_listener.local_addr().unwrap();
+        drop(dead_listener);
+
+        let live_listener = TcpListener::bind("127.0.0.1:0").expect("bind live port");
+        let live_addr = live_listener.local_addr().unwrap();
+
+        let res = connect_addrs_with_deadline(
+            &[dead_addr, live_addr],
+            Duration::from_millis(500),
+        );
+        assert!(res.is_ok(), "expected fallback to live address, got {res:?}");
+    }
+
+    #[test]
+    fn probe_host_port_with_timeouts_reports_dns_phase_for_unknown_host() {
+        let probe = probe_host_port_with_timeouts(
+            "nonexistent-win-explorer-fix-test-host.invalid",
+            445,
+            Duration::from_millis(300),
+            Duration::from_millis(50),
+        );
+        assert!(!probe.reachable);
+        assert_eq!(probe.probe_phase, ProbePhase::Dns);
+        assert!(probe.resolved_ips.is_empty());
+        assert!(probe.error.is_some());
+    }
+
+    #[test]
+    fn discovered_unc_share_json_preserves_legacy_fields() {
+        let share = DiscoveredUncShare {
+            unc: r"\\FREEBOX_SERVER\DISQUE 5 1".to_string(),
+            host: "FREEBOX_SERVER".to_string(),
+            share: "DISQUE 5 1".to_string(),
+            sources: vec!["WNet:Z:".to_string()],
+            reachable: false,
+            probe_phase: ProbePhase::Dns,
+            dns_latency_ms: 120.5,
+            tcp_latency_ms: 0.0,
+            probe_latency_ms: 120.5,
+            resolved_ips: Vec::new(),
+            probe_error: Some("DNS resolve failed: Hôte inconnu. (os error 11001)".to_string()),
+        };
+        let v = serde_json::to_value(&share).expect("serialize share");
+        for field in [
+            "unc",
+            "host",
+            "share",
+            "sources",
+            "reachable",
+            "probe_phase",
+            "probe_latency_ms",
+            "probe_error",
+        ] {
+            assert!(v.get(field).is_some(), "missing JSON field {field}");
+        }
+        assert_eq!(v["probe_phase"], "dns");
     }
 }

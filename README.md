@@ -1,6 +1,6 @@
 # BetterW10 (`win-turbo`)
 
-Modular Windows 10 native performance suite in Rust — **21-crate workspace** (`19` native CLI/daemon binaries + shared Win32/NT RAII core + E2E differential oracle & automated Hyper-V Windows 10 QA lab). Zero kernel drivers, zero `C:\Windows\System32` patching, 100% reversible OS integration.
+Modular Windows 10 native performance suite in Rust — **21-crate workspace** (`21` stripped native CLI/daemon binaries totaling `28.51 MB` under `[profile.release]` + shared Win32/NT RAII core + E2E differential oracle & automated Hyper-V Windows 10 QA lab). Zero kernel drivers, zero `C:\Windows\System32` patching, 100% reversible OS integration.
 
 ![BetterW10 Before vs After Performance Chart](benchmarks/win-turbo-before-after.png)
 
@@ -13,7 +13,7 @@ Modular Windows 10 native performance suite in Rust — **21-crate workspace** (
 | `ntfs-index` | Multi-volume NTFS MFT indexer & Named Pipe service | `FSCTL_QUERY_USN_JOURNAL`, `FSCTL_CREATE_USN_JOURNAL`, `FSCTL_ENUM_USN_DATA`, `FSCTL_READ_USN_JOURNAL` (+ auto-rebuild), `WTNIDX01` `memmap2`+BLAKE3 snapshot, `FxHashMap`, `\\.\pipe\win-turbo-index`, service `WinTurboIndex` |
 | `fast-copy` (`v2`) | High-speed copier, `--sparse`, ReFS clone & `--sync` | `IOCTL_STORAGE_QUERY_PROPERTY`, cross-disk double-buffered RAM slabs (`VirtualAlloc` + `MEM_LARGE_PAGES` fallback), `FILE_FLAG_SEQUENTIAL_SCAN` / `FILE_FLAG_NO_BUFFERING` IOCP, `--sparse` (`FSCTL_QUERY_ALLOCATED_RANGES` + `FSCTL_SET_SPARSE`), `--clone-refs` (`FSCTL_DUPLICATE_EXTENTS_TO_FILE` fallback), atomic `.fastcopy.tmp`, `--sync` |
 | `fast-parse` | Parallel SIMD log, regex & EVTX scanner | Sequential streaming ring pipeline + `memchr::memmem`, SIMD `--lines` / `-C/--context`, `aho-corasick` (`--patterns`), `regex` (`-e`), `PrefetchVirtualMemory` mmap hint, `SafeFileBuffer` fallback, `evtx` parser |
-| `win-telemetry` (`v2`) | Interactive TUI Task Manager & ETW Stall Tracer | `NtQuerySystemInformation` (class 5 & 64 handles), CPU%/Disk I/O deltas via `ProcessQueryScratch`, raw VT TUI (`top`) + guarded controls, PDH + ETW session, `trace` rolling `NT Kernel Logger` stall attribution (DPC/ISR/DiskIo/CSwitch/HardFault), IFEO `taskmgr.exe` |
+| `win-telemetry` (`v2`) | Interactive TUI Task Manager & ETW Stall Tracer | `NtQuerySystemInformation` (class 5 & 64 handles), instant `snapshot` mode (zero PDH/sleep by default; opt-in `--pdh`), CPU%/Disk I/O deltas via `ProcessQueryScratch`, raw VT TUI (`top`) + guarded controls, PDH + ETW session, `trace` rolling `NT Kernel Logger` stall attribution (DPC/ISR/DiskIo/CSwitch/HardFault), IFEO `taskmgr.exe` |
 | `win-ui-daemon` | Hardware/Session-safe Direct2D `Alt+Space` launcher | `RegisterHotKey`, async `\\.\pipe\win-turbo-index` ranking, `=` math evaluator, `>clip` persisted ring (`clipboard.json`), `ShellExecuteExW`, Direct2D + DirectWrite (`OffscreenDcTarget` Session 0 fallback, `RenderScratch`) |
 
 ### System Optimizers & Privacy / Stability Tools
@@ -29,9 +29,9 @@ Modular Windows 10 native performance suite in Rust — **21-crate workspace** (
 ### Next-Wave Windows 10 Rust Crates
 | Crate | Role | Key Windows 10 Mechanisms |
 | --- | --- | --- |
-| `win-explorer-fix` | Zero-COM `.lnk`/MPR/FolderType fix | Binary OLE/CFB `.lnk` UTF-16LE+ASCII UNC extractor (zero COM timeout), `WNetOpenEnumW` + parallel 150ms TCP `:445` reachability probe, `FolderType=NotSpecified` + `BagMRU Size=20000` + optional `--snappy-ui` with JSON backup/restore |
+| `win-explorer-fix` | Zero-COM `.lnk`/MPR/FolderType fix | Binary OLE/CFB `.lnk` UTF-16LE+ASCII UNC extractor (zero COM timeout), `WNetOpenEnumW` + split DNS (`1200ms`) vs TCP `:445` (`150ms`) reachability probe with `probe_phase`, IPv4-first ordering, and case-insensitive dedup, `FolderType=NotSpecified` + `BagMRU Size=20000` + optional `--snappy-ui` with JSON backup/restore |
 | `win-guard` | Idle maintenance & runaway cpu tamer | `GetLastInputInfo` + `SHQueryUserNotificationState` (`QUNS_BUSY`/`D3D_FULL_SCREEN`), whitelisted background tamer (`EcoQoS` + `VeryLow` IO/Page + optional `JobObjectCpuRateControlInformation`), strict PPL/Defender/system-exe blocklist + Drop restore |
-| `win-cli-shims` (`wt.exe`) | Unified PowerShell replacement CLI & `WinTurbo.psm1` | Single multicall `wt.exe` (`hash` BLAKE3/SHA-256, `zip`/`unzip`/`pack`/`unpack`, `find`, `grep`, `rm`, `dupes`, `copy`, `top`, `sys`) + drop-in `scripts/WinTurbo.psm1` cmdlets |
+| `win-cli-shims` (`wt.exe` + `win-bg.exe`) | Unified PowerShell replacement CLI, `WinTurbo.psm1` & windowless launcher | Single multicall `wt.exe` (`hash` BLAKE3/SHA-256, `zip`/`unzip`/`pack`/`unpack`, `find`, `grep`, `rm`, `dupes`, `copy`, `top`, `sys`, plus CIM-free `ps`, `svc`, `du`) + GUI-subsystem `win-bg.exe` (`#![windows_subsystem = "windows"]`, `CREATE_NO_WINDOW`, `KILL_ON_JOB_CLOSE`) for zero-console background daemons + drop-in `scripts/WinTurbo.psm1` cmdlets |
 | `win-power` | Cloned AC power plan, PCIe MSI-X & DPC monitor | Clones active scheme to `"WinTurbo Low-Latency"` (`PowerDuplicateScheme`, AC-only `CPMINCORES`/`PERFEPP`/`AHCI_LPM`/`NVME_IDLE`/`USB_SS`, keeps `IDLEDISABLE=0`), `HKLM\Enum\PCI` MSI-X/Affinity auditor (Gen2-safe), ETW DPC/ISR monitor |
 | `win-startup-cache` | Deterministic cold-start pre-warmer & profiler | `.wtprof` mmap+BLAKE3 binary profile (`WTPROF01`), safe PE32/PE32+ import/delay-load parser + `EnumProcessModules`, `rayon` batched `PrefetchVirtualMemory` under RAII `IoPriorityHint::Low`, `bench` uncached 4K vs warm pre-warm |
 | `win-net` | Dynamic kernel WFP filter, MMCSS/TCP & IpHelper | Crash-safe `FWPM_SESSION_FLAG_DYNAMIC` WFP engine (auto-purged on exit/crash), reversible `SystemResponsiveness`/`TCPNoDelay`/`TcpAckFrequency` backup/restore, `GetIfTable2`/`GetTcpTable2`, `SIO_LOOPBACK_FAST_PATH` probe & loopback bench |
@@ -77,6 +77,19 @@ Additional live VM metrics from [`2448542`](benchmarks/results/2448542_20261130T
 - `win-telemetry trace`: live `NT Kernel Logger` stall capture (`disk_max=25.7 ms`, `hard_faults=2`)
 - `win-scheduler` / `win-power` / `win-io-boost` / `win-mem` / `win-explorer-fix` / `win-shell-audit`: all verified non-destructive with `all_quality_gates: true` (`DISM`/`SFC` clean, `0` leaks, `0` dumps).
 
+### Low-Spec Hardware Verification Run (PC 2: Acer Aspire ES1-731, Celeron N3060 2c / 4 GB RAM, Win10 17763)
+
+Live hardware run on Win10 LTSC 1809 (`17763`) via [`lab/bench-pc2.ps1`](lab/bench-pc2.ps1) (raw report: [`benchmarks/results/pc2_20261202.json`](benchmarks/results/pc2_20261202.json)):
+
+| Module / Benchmark | Win10 Native (`p50`) | Rust (`p50`) | Speedup |
+| --- | ---: | ---: | --- |
+| `ntfs-index` vs `dir /s /b *.dll` | 1,020.35 ms | 92.58 ms | **11.02x** |
+| `wt du` vs `Get-ChildItem -Recurse` (`C:\Windows\System32`) | 4,141.9 ms | 640.6 ms | **6.47x** |
+| `wt hash` (`BLAKE3` 16 MiB vs `Get-FileHash SHA256`) | 370.62 ms | 107.72 ms | **3.44x** |
+| `fast-parse` vs `findstr /I` (10 MiB / 200k lines) | 146.50 ms | 55.02 ms | **2.66x** |
+| `win-telemetry` (`snapshot` instant mode) vs `Get-CimInstance`/`Get-Process` | 87.74 ms | 47.20 ms | **1.86x** (`18.8x` faster than prior 889 ms PDH init) |
+| `win-compress` vs `Compress-Archive` (16 MiB ZIP) | 1,892.89 ms | 1,354.91 ms | **1.40x** |
+
 Host verification (`x86_64-pc-windows-gnu`, `rustc 1.98`):
 - `cargo clippy --workspace --all-targets -- -D warnings`: **0 warnings across all 21 crates**
 - `cargo test --workspace`: **154 passed, 0 failed across 63 suites** (including `tests-e2e --test vhdx_oracle`, 2,015 hostile NTFS files with 100% BLAKE3/size/mtime/attribute parity)
@@ -91,5 +104,5 @@ cargo build --release --workspace
 
 ## Safe OS Integration & Hyper-V Lab
 
-- `scripts/deploy.ps1` / `scripts/rollback.ps1` + `scripts/WinTurbo.psm1`: copies all 19 CLI/daemon binaries into `BinDir` and applies reversible non-destructive registration (service `WinTurboIndex`, IFEO `taskmgr.exe`, user `PATH`, scheduled logon task `WinTurboUiDaemon`, clipboard history toggle) with state snapshot in `backup-state.json`. Never touches `C:\Windows\System32` or `Winlogon\Shell`.
-- `lab/01-setup-vm.ps1` – `lab/06-optimize-pgo.ps1`: automated Hyper-V VM setup, deterministic hostile/log/EVTX corpus builder, PowerShell Direct benchmark orchestration, 4 Quality Gates (Differential Oracle, Soak leak slope, Zero CrashDump/EventLog/orphan ETW, Deploy+Rollback + `sfc /verifyonly` + `DISM /CheckHealth`), and statistical comparator (`05-compare-runs.py`).
+- `scripts/deploy.ps1` / `scripts/rollback.ps1` + `scripts/WinTurbo.psm1`: deploys all `21` stripped release binaries (`28.51 MB` total via `[profile.release]` `strip = "symbols"`) into `BinDir` with `backup-state.json` schema v2 idempotency. Routes `WinTurboUiDaemon` and opt-in daemons (`-EnableScheduler`, `-EnableGuard`, `-EnableMem`) through `win-bg.exe` (`#![windows_subsystem = "windows"]`, `CREATE_NO_WINDOW`, `KILL_ON_JOB_CLOSE`) for zero console windows, disables/restores `WSearch` and `SysMain`, wires `$PROFILE.CurrentUserAllHosts` with a fenced `WinTurbo.psm1` block, configures IFEO `taskmgr.exe` + user `PATH` + clipboard toggle, and stages a self-elevating `Desktop\Revert-BetterW10\REVERT_BETTERW10.bat` backed by local `rollback.ps1`. Never touches `C:\Windows\System32` or `Winlogon\Shell`.
+- `lab/01-setup-vm.ps1` – `lab/06-optimize-pgo.ps1` + `lab/bench-pc2.ps1`: automated Hyper-V VM setup, deterministic hostile/log/EVTX corpus builder, PowerShell Direct & live low-spec hardware benchmark harnesses, 4 Quality Gates (Differential Oracle, Soak leak slope, Zero CrashDump/EventLog/orphan ETW, Deploy+Rollback + `sfc /verifyonly` + `DISM /CheckHealth`), and statistical comparator (`05-compare-runs.py`).

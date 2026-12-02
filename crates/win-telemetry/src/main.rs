@@ -90,6 +90,8 @@ enum Commands {
         top: usize,
         #[arg(long)]
         json: bool,
+        #[arg(long)]
+        pdh: bool,
     },
     Watch {
         #[arg(long, default_value_t = 500)]
@@ -136,7 +138,7 @@ fn main() {
                 if is_interactive_console() {
                     run_tui(TuiConfig::default())
                 } else {
-                    cmd_snapshot(20, false)
+                    cmd_snapshot(20, false, false)
                 }
             }
             Some(Commands::Top {
@@ -166,7 +168,7 @@ fn main() {
             Some(Commands::Priority { pid, level, force }) => {
                 set_process_priority(pid, level, force)
             }
-            Some(Commands::Snapshot { top, json }) => cmd_snapshot(top, json),
+            Some(Commands::Snapshot { top, json, pdh }) => cmd_snapshot(top, json, pdh),
             Some(Commands::Watch {
                 interval_ms,
                 etw,
@@ -227,12 +229,16 @@ fn cmd_handles(pid: Option<u32>, limit: usize, json: bool) -> TelemetryResult<()
     Ok(())
 }
 
-fn cmd_snapshot(top: usize, json: bool) -> TelemetryResult<()> {
-    let mut pdh = OwnedPdhQuery::open().ok();
-    if pdh.is_some() {
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    let snap = capture_snapshot(pdh.as_mut(), top)?;
+fn cmd_snapshot(top: usize, json: bool, enable_pdh: bool) -> TelemetryResult<()> {
+    let snap = if enable_pdh {
+        let mut pdh = OwnedPdhQuery::open().ok();
+        if pdh.is_some() {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        capture_snapshot(pdh.as_mut(), top)?
+    } else {
+        capture_snapshot(None, top)?
+    };
     let self_metrics = collect_self_metrics()?;
 
     if json {

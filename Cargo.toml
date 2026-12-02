@@ -84,8 +84,8 @@ opt-level = 3
 lto = "fat"
 codegen-units = 1
 panic = "abort"
-debug = true
-strip = "none"
+debug = false
+strip = "symbols"
 
 [profile.release-pgo]
 inherits = "release"
@@ -94,3 +94,4 @@ lto = "fat"
 codegen-units = 1
 panic = "abort"
 debug = true
+strip = "none"

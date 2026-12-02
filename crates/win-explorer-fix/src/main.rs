@@ -9,7 +9,8 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand};
 use win_explorer_fix::{
     apply_explorer_fix_in_scope, audit_explorer, default_backup_path, restore_from_manifest,
-    scan_shares, ApplyOptions, ExplorerBackupManifest, RegistryScope,
+    scan_shares_with_timeouts, ApplyOptions, ExplorerBackupManifest, ProbePhase, RegistryScope,
+    DEFAULT_DNS_TIMEOUT_MS, DEFAULT_TCP_TIMEOUT_MS,
 };
 
 #[derive(Debug, Parser)]
@@ -32,8 +33,10 @@ enum Command {
     },
     /// Scan Quick Access AutomaticDestinations, ComDlg32 MRU & WNet drives for unreachable UNC shares
     ScanShares {
-        #[arg(long, default_value_t = 150)]
+        #[arg(long, default_value_t = DEFAULT_TCP_TIMEOUT_MS)]
         timeout_ms: u64,
+        #[arg(long, default_value_t = DEFAULT_DNS_TIMEOUT_MS)]
+        dns_timeout_ms: u64,
         #[arg(long)]
         json: bool,
     },
@@ -87,26 +90,46 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
-        Command::ScanShares { timeout_ms, json } => {
-            let rep = scan_shares(timeout_ms);
+        Command::ScanShares {
+            timeout_ms,
+            dns_timeout_ms,
+            json,
+        } => {
+            let rep = scan_shares_with_timeouts(dns_timeout_ms, timeout_ms);
             if json {
                 println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
             } else {
                 println!(
-                    "files={} keys={} mapped_drives={} unc_shares={} dead_shares={}",
+                    "files={} keys={} mapped_drives={} unc_shares={} dead_shares={} dns_timeout_ms={} tcp_timeout_ms={}",
                     rep.files_scanned,
                     rep.registry_keys_scanned,
                     rep.mapped_drives.len(),
                     rep.discovered_shares.len(),
-                    rep.dead_share_count
+                    rep.dead_share_count,
+                    rep.dns_timeout_ms,
+                    rep.probe_timeout_ms
                 );
                 for s in &rep.discovered_shares {
+                    let status = match s.probe_phase {
+                        ProbePhase::Ok => "OK",
+                        ProbePhase::Dns => "DNS_FAIL",
+                        ProbePhase::Tcp => "TCP_DEAD",
+                    };
+                    let err_suffix = s
+                        .probe_error
+                        .as_deref()
+                        .map(|e| format!(" | err={e}"))
+                        .unwrap_or_default();
                     println!(
-                        "  {} [{}] {:.1}ms ({})",
+                        "  {} [{} phase={}] {:.1}ms (dns={:.1}ms tcp={:.1}ms) ({}){}",
                         s.unc,
-                        if s.reachable { "OK" } else { "DEAD/TIMEOUT" },
+                        status,
+                        s.probe_phase.as_str(),
                         s.probe_latency_ms,
-                        s.sources.first().map(String::as_str).unwrap_or("")
+                        s.dns_latency_ms,
+                        s.tcp_latency_ms,
+                        s.sources.first().map(String::as_str).unwrap_or(""),
+                        err_suffix
                     );
                 }
             }

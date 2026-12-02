@@ -6,7 +6,9 @@
     - Disables WSearch and registers/starts ntfs-index.exe as Windows Service WinTurboIndex.
     - Sets official IFEO Debugger key on taskmgr.exe -> win-telemetry.exe (Sysinternals pattern).
     - Prepends BinDir to User PATH cleanly without duplicates and broadcasts WM_SETTINGCHANGE.
-    - Disables native Windows Clipboard History (EnableClipboardHistory = 0) and registers/starts win-ui-daemon.exe.
+    - Disables native Windows Clipboard History (EnableClipboardHistory = 0) and registers/starts win-ui-daemon.exe via win-bg.exe (zero console windows).
+    - Optionally registers/starts win-scheduler, win-guard, and win-mem daemons via opt-in switches (routed through win-bg.exe).
+    - Disables SysMain (Superfetch) unless -SkipSysMain, wires WinTurbo.psm1 into $PROFILE.CurrentUserAllHosts unless -SkipProfile, and creates a Desktop Revert-BetterW10 folder unless -SkipDesktopRevert.
     - NEVER modifies C:\Windows\System32 binaries or Winlogon\Shell.
 .EXAMPLE
     powershell -ExecutionPolicy Bypass -File .\scripts\deploy.ps1 -BinDir "C:\win-turbo\bin"
@@ -18,6 +20,12 @@ param(
     [string]$BackupPath = "C:\win-turbo\backup-state.json",
     [string]$ServiceName = "WinTurboIndex",
     [string]$TaskName = "WinTurboUiDaemon",
+    [switch]$EnableScheduler,
+    [switch]$EnableGuard,
+    [switch]$EnableMem,
+    [switch]$SkipSysMain,
+    [switch]$SkipProfile,
+    [switch]$SkipDesktopRevert,
     [switch]$SkipServiceStart,
     [switch]$SkipDaemonStart
 )
@@ -70,28 +78,41 @@ function Send-EnvironmentSettingChange {
     )
 }
 
-function Get-WSearchBackupState {
-    $svcRegPath = "HKLM:\SYSTEM\CurrentControlSet\Services\WSearch"
-    $svc = Get-Service -Name "WSearch" -ErrorAction SilentlyContinue
+function Test-HasProperty {
+    param(
+        [object]$InputObject,
+        [string]$PropertyName
+    )
+    if ($null -eq $InputObject) { return $false }
+    return ($null -ne $InputObject.PSObject.Properties[$PropertyName])
+}
+
+function Get-ServiceBackupState {
+    param(
+        [string]$Name,
+        [string]$DefaultStartType = "delayed-auto"
+    )
+    $svcRegPath = "HKLM:\SYSTEM\CurrentControlSet\Services\$Name"
+    $svc = Get-Service -Name $Name -ErrorAction SilentlyContinue
     if (-not $svc -and -not (Test-Path -LiteralPath $svcRegPath)) {
         return [ordered]@{
             existed          = $false
             startDword       = $null
             delayedAutostart = $null
-            scStartType      = "delayed-auto"
+            scStartType      = $DefaultStartType
             wasRunning       = $false
         }
     }
 
     $props = Get-ItemProperty -LiteralPath $svcRegPath -ErrorAction SilentlyContinue
-    $startDword = if ($null -ne $props.Start) { [int]$props.Start } else { 2 }
-    $delayed = if ($null -ne $props.DelayedAutostart) { [int]$props.DelayedAutostart } else { 0 }
+    $startDword = if ((Test-HasProperty -InputObject $props -PropertyName "Start") -and $null -ne $props.Start) { [int]$props.Start } else { 2 }
+    $delayed = if ((Test-HasProperty -InputObject $props -PropertyName "DelayedAutostart") -and $null -ne $props.DelayedAutostart) { [int]$props.DelayedAutostart } else { 0 }
 
     $scStartType = switch ($startDword) {
         2 { if ($delayed -eq 1) { "delayed-auto" } else { "auto" } }
         3 { "demand" }
         4 { "disabled" }
-        default { "delayed-auto" }
+        default { $DefaultStartType }
     }
 
     return [ordered]@{
@@ -101,6 +122,55 @@ function Get-WSearchBackupState {
         scStartType      = $scStartType
         wasRunning       = ($null -ne $svc -and $svc.Status -eq [System.ServiceProcess.ServiceControllerStatus]::Running)
     }
+}
+
+function Get-WSearchBackupState {
+    return (Get-ServiceBackupState -Name "WSearch" -DefaultStartType "delayed-auto")
+}
+
+function Get-SysMainBackupState {
+    return (Get-ServiceBackupState -Name "SysMain" -DefaultStartType "auto")
+}
+
+function Resolve-PowerShellProfilePath {
+    $profVar = Get-Variable -Name "PROFILE" -ErrorAction SilentlyContinue
+    if ($null -ne $profVar -and $null -ne $profVar.Value) {
+        if ((Test-HasProperty -InputObject $profVar.Value -PropertyName "CurrentUserAllHosts") -and -not [string]::IsNullOrWhiteSpace([string]$profVar.Value.CurrentUserAllHosts)) {
+            return [string]$profVar.Value.CurrentUserAllHosts
+        }
+        if ($profVar.Value -is [string] -and -not [string]::IsNullOrWhiteSpace($profVar.Value)) {
+            return (Join-Path (Split-Path -Parent $profVar.Value) "profile.ps1")
+        }
+    }
+    $docs = [Environment]::GetFolderPath("MyDocuments")
+    return (Join-Path $docs "WindowsPowerShell\profile.ps1")
+}
+
+function Get-PsProfileBackupState {
+    param([string]$ProfilePath)
+    if (-not (Test-Path -LiteralPath $ProfilePath)) {
+        return [ordered]@{
+            path            = $ProfilePath
+            existed         = $false
+            originalContent = $null
+        }
+    }
+    $content = [System.IO.File]::ReadAllText($ProfilePath, [System.Text.Encoding]::UTF8)
+    return [ordered]@{
+        path            = $ProfilePath
+        existed         = $true
+        originalContent = $content
+    }
+}
+
+function Resolve-DesktopRevertDir {
+    $baseDesktop = if (-not [string]::IsNullOrWhiteSpace($env:USERPROFILE)) {
+        Join-Path $env:USERPROFILE "Desktop"
+    }
+    else {
+        [Environment]::GetFolderPath("Desktop")
+    }
+    return (Join-Path $baseDesktop "Revert-BetterW10")
 }
 
 function Get-IfeoBackupState {
@@ -198,12 +268,140 @@ function Resolve-NtfsIndexServiceArgs {
     return "`"$ExePath`""
 }
 
+function Register-WinTurboDaemonTask {
+    [CmdletBinding(SupportsShouldProcess = $true)]
+    param(
+        [string]$DaemonTaskName,
+        [string]$Description,
+        [string]$BgLauncherExe,
+        [string]$LogPath,
+        [string]$ExePath,
+        [string]$Arguments = "",
+        [string]$WorkingDirectory,
+        [string]$ProcessName,
+        [switch]$SkipStart
+    )
+
+    $bgArgs = "--log `"$LogPath`" -- `"$ExePath`""
+    if (-not [string]::IsNullOrWhiteSpace($Arguments)) {
+        $bgArgs = "$bgArgs $Arguments"
+    }
+
+    if ($PSCmdlet.ShouldProcess($DaemonTaskName, "Register logon scheduled task via win-bg.exe for $ExePath $Arguments")) {
+        $logParent = Split-Path -Parent $LogPath
+        if (-not [string]::IsNullOrWhiteSpace($logParent) -and -not (Test-Path -LiteralPath $logParent)) {
+            New-Item -ItemType Directory -Path $logParent -Force | Out-Null
+        }
+
+        $currentUser = "$env:USERDOMAIN\$env:USERNAME"
+        $action = New-ScheduledTaskAction -Execute $BgLauncherExe -Argument $bgArgs -WorkingDirectory $WorkingDirectory
+        $trigger = New-ScheduledTaskTrigger -AtLogOn -User $currentUser
+        $principal = New-ScheduledTaskPrincipal -UserId $currentUser -LogonType Interactive -RunLevel Highest
+        $settings = New-ScheduledTaskSettingsSet `
+            -AllowStartIfOnBatteries `
+            -DontStopIfGoingOnBatteries `
+            -MultipleInstances IgnoreNew `
+            -ExecutionTimeLimit ([TimeSpan]::Zero)
+
+        Register-ScheduledTask `
+            -TaskName $DaemonTaskName `
+            -Description $Description `
+            -Action $action `
+            -Trigger $trigger `
+            -Principal $principal `
+            -Settings $settings `
+            -Force | Out-Null
+        Write-Host "[TASK] Registered scheduled logon task $DaemonTaskName -> win-bg.exe $bgArgs"
+    }
+
+    if (-not $SkipStart) {
+        $running = Get-Process -Name $ProcessName -ErrorAction SilentlyContinue
+        if (-not $running) {
+            if ($PSCmdlet.ShouldProcess($ExePath, "Start $ProcessName daemon via win-bg.exe")) {
+                Start-ScheduledTask -TaskName $DaemonTaskName -ErrorAction SilentlyContinue
+                Start-Sleep -Milliseconds 400
+                $runningAfter = Get-Process -Name $ProcessName -ErrorAction SilentlyContinue
+                if (-not $runningAfter) {
+                    Start-Process -FilePath $BgLauncherExe -ArgumentList $bgArgs -WorkingDirectory $WorkingDirectory -WindowStyle Hidden
+                }
+                Write-Host "[DAEMON] $ProcessName launched (windowless via win-bg.exe)"
+            }
+        }
+        else {
+            Write-Host "[DAEMON] $ProcessName already running"
+        }
+    }
+}
+
+function Install-DesktopRevertKit {
+    [CmdletBinding(SupportsShouldProcess = $true)]
+    param(
+        [string]$RevertDir,
+        [string]$LocalRollbackScript,
+        [string]$InstallRoot
+    )
+
+    $batPath = Join-Path $RevertDir "REVERT_BETTERW10.bat"
+    $logPath = Join-Path $InstallRoot "revert.log"
+    if ($PSCmdlet.ShouldProcess($batPath, "Create Desktop UAC self-elevating revert script")) {
+        if (-not (Test-Path -LiteralPath $RevertDir)) {
+            New-Item -ItemType Directory -Path $RevertDir -Force | Out-Null
+        }
+
+        $batContent = @"
+@echo off
+setlocal EnableExtensions
+net session >nul 2>&1
+if %errorlevel% neq 0 (
+    echo Requesting Administrator privileges to revert BetterW10...
+    powershell -NoProfile -ExecutionPolicy Bypass -Command "Start-Process -FilePath '%~f0' -Verb RunAs"
+    exit /b
+)
+set "WINTURBO_REVERT_SELF=%~dp0"
+cd /d "%SystemRoot%\System32"
+set "INSTALL_ROOT=$InstallRoot"
+set "LOG_FILE=$logPath"
+set "ROLLBACK_SCRIPT=$LocalRollbackScript"
+if not exist "%INSTALL_ROOT%" mkdir "%INSTALL_ROOT%"
+if not exist "%ROLLBACK_SCRIPT%" (
+    echo [ERROR] Local rollback script not found: %ROLLBACK_SCRIPT%
+    pause
+    exit /b 1
+)
+echo [BetterW10] Reverting OS integration...
+echo [BetterW10] Log file: %LOG_FILE%
+powershell -NoProfile -ExecutionPolicy Bypass -File "%ROLLBACK_SCRIPT%" > "%LOG_FILE%" 2>&1
+set "RC=%errorlevel%"
+type "%LOG_FILE%"
+echo.
+if %RC% equ 0 (
+    echo [DONE] BetterW10 cleanly reverted. Log saved to %LOG_FILE%
+    echo [CLEANUP] Removing Desktop Revert-BetterW10 folder on exit...
+    pause
+    start "" /b cmd /c "ping 127.0.0.1 -n 2 >nul & rd /s /q "%WINTURBO_REVERT_SELF%""
+    exit /b 0
+) else (
+    echo [ERROR] Rollback exited with code %RC%. See %LOG_FILE%
+    pause
+    exit /b %RC%
+)
+"@
+        [System.IO.File]::WriteAllText($batPath, $batContent, [System.Text.Encoding]::ASCII)
+        Write-Host "[REVERT] Created Desktop revert launcher at $batPath"
+    }
+}
+
 if (-not $WhatIfPreference -and -not (Test-IsAdministrator)) {
     throw "deploy.ps1 must be run from an elevated (Administrator) PowerShell session."
 }
 
 $resolvedBinDir = [System.IO.Path]::GetFullPath($BinDir)
+$installRoot = Split-Path -Parent $resolvedBinDir
+$installScriptsDir = Join-Path $installRoot "scripts"
+$logsDir = Join-Path $installRoot "logs"
 $backupDir = Split-Path -Parent $BackupPath
+$psProfilePath = Resolve-PowerShellProfilePath
+$desktopRevertDir = Resolve-DesktopRevertDir
 
 if (-not [string]::IsNullOrWhiteSpace($SourceBinDir)) {
     $resolvedSource = [System.IO.Path]::GetFullPath($SourceBinDir)
@@ -229,6 +427,7 @@ if (-not [string]::IsNullOrWhiteSpace($SourceBinDir)) {
             "win-explorer-fix.exe",
             "win-guard.exe",
             "wt.exe",
+            "win-bg.exe",
             "win-power.exe",
             "win-startup-cache.exe",
             "win-net.exe",
@@ -240,21 +439,85 @@ if (-not [string]::IsNullOrWhiteSpace($SourceBinDir)) {
                 Copy-Item -LiteralPath $srcFile -Destination (Join-Path $resolvedBinDir $binName) -Force
             }
         }
-        $shimModule = Join-Path (Split-Path -Parent $PSScriptRoot) "scripts\WinTurbo.psm1"
-        if (Test-Path -LiteralPath $shimModule) {
-            Copy-Item -LiteralPath $shimModule -Destination (Join-Path (Split-Path -Parent $resolvedBinDir) "scripts\WinTurbo.psm1") -Force -ErrorAction SilentlyContinue
+    }
+}
+
+# Stage local WinTurbo.psm1 and rollback.ps1 into $installScriptsDir for offline revert & profile import
+if ($PSCmdlet.ShouldProcess($installScriptsDir, "Stage local WinTurbo.psm1 and rollback.ps1")) {
+    if (-not (Test-Path -LiteralPath $installScriptsDir)) {
+        New-Item -ItemType Directory -Path $installScriptsDir -Force | Out-Null
+    }
+    foreach ($scriptName in @("WinTurbo.psm1", "rollback.ps1")) {
+        $srcScript = Join-Path $PSScriptRoot $scriptName
+        if (-not (Test-Path -LiteralPath $srcScript)) {
+            $srcScript = Join-Path (Split-Path -Parent $PSScriptRoot) "scripts\$scriptName"
+        }
+        if (Test-Path -LiteralPath $srcScript) {
+            $dstScript = Join-Path $installScriptsDir $scriptName
+            if (-not ([System.IO.Path]::GetFullPath($srcScript) -ieq [System.IO.Path]::GetFullPath($dstScript))) {
+                Copy-Item -LiteralPath $srcScript -Destination $dstScript -Force
+            }
         }
     }
 }
 
-$ntfsIndexExe   = Join-Path $resolvedBinDir "ntfs-index.exe"
+$ntfsIndexExe    = Join-Path $resolvedBinDir "ntfs-index.exe"
 $winTelemetryExe = Join-Path $resolvedBinDir "win-telemetry.exe"
-$winUiDaemonExe = Join-Path $resolvedBinDir "win-ui-daemon.exe"
+$winUiDaemonExe  = Join-Path $resolvedBinDir "win-ui-daemon.exe"
+$winBgExe        = Join-Path $resolvedBinDir "win-bg.exe"
 
-foreach ($requiredExe in @($ntfsIndexExe, $winTelemetryExe, $winUiDaemonExe)) {
+$selectedOptionalDaemons = New-Object 'System.Collections.Generic.List[object]'
+if ($EnableScheduler) {
+    $selectedOptionalDaemons.Add([ordered]@{
+        taskName    = "WinTurboScheduler"
+        processName = "win-scheduler"
+        exeName     = "win-scheduler.exe"
+        arguments   = "daemon --throttle-bg"
+        description = "WinTurbo Foreground Responsiveness & EcoQoS Scheduler Daemon"
+    })
+}
+if ($EnableGuard) {
+    $selectedOptionalDaemons.Add([ordered]@{
+        taskName    = "WinTurboGuard"
+        processName = "win-guard"
+        exeName     = "win-guard.exe"
+        arguments   = "daemon"
+        description = "WinTurbo Idle Maintenance & Runaway CPU Guard Daemon"
+    })
+}
+if ($EnableMem) {
+    $selectedOptionalDaemons.Add([ordered]@{
+        taskName    = "WinTurboMem"
+        processName = "win-mem"
+        exeName     = "win-mem.exe"
+        arguments   = "watch --threshold-pct 78 --cooldown-secs 60"
+        description = "WinTurbo Standby List & Focus Working-Set Watch Daemon"
+    })
+}
+
+$requiredExes = New-Object 'System.Collections.Generic.List[string]'
+$requiredExes.Add($ntfsIndexExe)
+$requiredExes.Add($winTelemetryExe)
+$requiredExes.Add($winUiDaemonExe)
+$requiredExes.Add($winBgExe)
+foreach ($optDaemon in $selectedOptionalDaemons) {
+    $requiredExes.Add((Join-Path $resolvedBinDir $optDaemon.exeName))
+}
+
+foreach ($requiredExe in $requiredExes) {
     if (-not (Test-Path -LiteralPath $requiredExe)) {
         throw "Required WinTurbo binary not found: $requiredExe (pass -SourceBinDir or place binaries in -BinDir)."
     }
+}
+
+$optionalBackupEntries = New-Object 'System.Collections.Generic.List[object]'
+foreach ($optDaemon in $selectedOptionalDaemons) {
+    $optionalBackupEntries.Add([ordered]@{
+        taskName    = $optDaemon.taskName
+        processName = $optDaemon.processName
+        exeName     = $optDaemon.exeName
+        arguments   = $optDaemon.arguments
+    })
 }
 
 # 1. Backup current state once (idempotent: never overwrite existing pre-deploy backup)
@@ -264,15 +527,19 @@ if (-not (Test-Path -LiteralPath $BackupPath)) {
             New-Item -ItemType Directory -Path $backupDir -Force | Out-Null
         }
         $backupObj = [ordered]@{
-            schemaVersion     = 1
+            schemaVersion     = 2
             createdAtUtc      = [DateTime]::UtcNow.ToString("o")
             binDir            = $resolvedBinDir
             serviceName       = $ServiceName
             scheduledTaskName = $TaskName
+            optionalTasks     = $optionalBackupEntries.ToArray()
             wsearch           = Get-WSearchBackupState
+            sysMain           = if (-not $SkipSysMain) { Get-SysMainBackupState } else { $null }
             ifeoTaskmgr       = Get-IfeoBackupState
             userPath          = Get-UserPathBackupState
             clipboard         = Get-ClipboardBackupState
+            psProfile         = if (-not $SkipProfile) { Get-PsProfileBackupState -ProfilePath $psProfilePath } else { $null }
+            desktopRevertDir  = if (-not $SkipDesktopRevert) { $desktopRevertDir } else { $null }
         }
         $tmpBackup = "$BackupPath.tmp"
         $json = $backupObj | ConvertTo-Json -Depth 6
@@ -283,6 +550,57 @@ if (-not (Test-Path -LiteralPath $BackupPath)) {
 }
 else {
     Write-Host "[BACKUP] Existing backup preserved at $BackupPath"
+    if ($PSCmdlet.ShouldProcess($BackupPath, "Merge v2 metadata into existing backup-state.json")) {
+        $rawExisting = [System.IO.File]::ReadAllText($BackupPath, [System.Text.Encoding]::UTF8)
+        $existingBackup = $rawExisting | ConvertFrom-Json
+        $changed = $false
+
+        if ($optionalBackupEntries.Count -gt 0) {
+            $mergedTasks = New-Object 'System.Collections.Generic.List[object]'
+            $seenTasks = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+
+            if (Test-HasProperty -InputObject $existingBackup -PropertyName "optionalTasks") {
+                foreach ($existingTask in @($existingBackup.optionalTasks)) {
+                    if ($null -ne $existingTask -and (Test-HasProperty -InputObject $existingTask -PropertyName "taskName")) {
+                        $existingTaskName = [string]$existingTask.taskName
+                        if (-not [string]::IsNullOrWhiteSpace($existingTaskName) -and $seenTasks.Add($existingTaskName)) {
+                            $mergedTasks.Add($existingTask)
+                        }
+                    }
+                }
+            }
+
+            foreach ($entry in $optionalBackupEntries) {
+                if ($seenTasks.Add([string]$entry.taskName)) {
+                    $mergedTasks.Add($entry)
+                    $changed = $true
+                }
+            }
+            $existingBackup | Add-Member -NotePropertyName "optionalTasks" -NotePropertyValue $mergedTasks.ToArray() -Force
+        }
+
+        if (-not $SkipSysMain -and (-not (Test-HasProperty -InputObject $existingBackup -PropertyName "sysMain") -or $null -eq $existingBackup.sysMain)) {
+            $existingBackup | Add-Member -NotePropertyName "sysMain" -NotePropertyValue (Get-SysMainBackupState) -Force
+            $changed = $true
+        }
+        if (-not $SkipProfile -and (-not (Test-HasProperty -InputObject $existingBackup -PropertyName "psProfile") -or $null -eq $existingBackup.psProfile)) {
+            $existingBackup | Add-Member -NotePropertyName "psProfile" -NotePropertyValue (Get-PsProfileBackupState -ProfilePath $psProfilePath) -Force
+            $changed = $true
+        }
+        if (-not $SkipDesktopRevert -and (-not (Test-HasProperty -InputObject $existingBackup -PropertyName "desktopRevertDir") -or [string]::IsNullOrWhiteSpace([string]$existingBackup.desktopRevertDir))) {
+            $existingBackup | Add-Member -NotePropertyName "desktopRevertDir" -NotePropertyValue $desktopRevertDir -Force
+            $changed = $true
+        }
+
+        if ($changed) {
+            $existingBackup | Add-Member -NotePropertyName "schemaVersion" -NotePropertyValue 2 -Force
+            $tmpBackup = "$BackupPath.tmp"
+            $json = $existingBackup | ConvertTo-Json -Depth 6
+            [System.IO.File]::WriteAllText($tmpBackup, $json, [System.Text.UTF8Encoding]::new($false))
+            Move-Item -LiteralPath $tmpBackup -Destination $BackupPath -Force
+            Write-Host "[BACKUP] Merged v2 fields into $BackupPath (schemaVersion=2)"
+        }
+    }
 }
 
 # 2. Disable WSearch & register/start WinTurboIndex service
@@ -300,6 +618,26 @@ if ($null -ne $wsearchSvc) {
             throw "Failed to disable WSearch via sc.exe (exit $LASTEXITCODE): $scOut"
         }
         Write-Host "[SERVICE] WSearch stopped and disabled"
+    }
+}
+
+# 2b. Stop & disable SysMain (Superfetch) unless -SkipSysMain
+if (-not $SkipSysMain) {
+    $sysMainSvc = Get-Service -Name "SysMain" -ErrorAction SilentlyContinue
+    if ($null -ne $sysMainSvc) {
+        if ($sysMainSvc.Status -ne [System.ServiceProcess.ServiceControllerStatus]::Stopped) {
+            if ($PSCmdlet.ShouldProcess("SysMain", "Stop SysMain (Superfetch) service")) {
+                Stop-Service -Name "SysMain" -Force -ErrorAction Stop
+                $sysMainSvc.WaitForStatus([System.ServiceProcess.ServiceControllerStatus]::Stopped, [TimeSpan]::FromSeconds(20))
+            }
+        }
+        if ($PSCmdlet.ShouldProcess("SysMain", "Disable SysMain startup via sc.exe")) {
+            $scOut = & sc.exe config SysMain start= disabled 2>&1
+            if ($LASTEXITCODE -ne 0) {
+                throw "Failed to disable SysMain via sc.exe (exit $LASTEXITCODE): $scOut"
+            }
+            Write-Host "[SERVICE] SysMain stopped and disabled"
+        }
     }
 }
 
@@ -403,44 +741,91 @@ if ($PSCmdlet.ShouldProcess($clipboardKeyPath, "Set EnableClipboardHistory = 0")
     Write-Host "[CLIPBOARD] EnableClipboardHistory set to 0"
 }
 
-if ($PSCmdlet.ShouldProcess($TaskName, "Register logon scheduled task for $winUiDaemonExe")) {
-    $currentUser = "$env:USERDOMAIN\$env:USERNAME"
-    $action = New-ScheduledTaskAction -Execute $winUiDaemonExe -WorkingDirectory $resolvedBinDir
-    $trigger = New-ScheduledTaskTrigger -AtLogOn -User $currentUser
-    $principal = New-ScheduledTaskPrincipal -UserId $currentUser -LogonType Interactive -RunLevel Highest
-    $settings = New-ScheduledTaskSettingsSet `
-        -AllowStartIfOnBatteries `
-        -DontStopIfGoingOnBatteries `
-        -MultipleInstances IgnoreNew `
-        -ExecutionTimeLimit ([TimeSpan]::Zero)
+Register-WinTurboDaemonTask `
+    -DaemonTaskName $TaskName `
+    -Description "WinTurbo UI & Clipboard Overlay Daemon" `
+    -BgLauncherExe $winBgExe `
+    -LogPath (Join-Path $logsDir "$TaskName.log") `
+    -ExePath $winUiDaemonExe `
+    -Arguments "" `
+    -WorkingDirectory $resolvedBinDir `
+    -ProcessName "win-ui-daemon" `
+    -SkipStart:$SkipDaemonStart
 
-    Register-ScheduledTask `
-        -TaskName $TaskName `
-        -Description "WinTurbo UI & Clipboard Overlay Daemon" `
-        -Action $action `
-        -Trigger $trigger `
-        -Principal $principal `
-        -Settings $settings `
-        -Force | Out-Null
-    Write-Host "[TASK] Registered scheduled logon task $TaskName -> $winUiDaemonExe"
+# 6. Register & start optional opt-in optimization daemons (windowless via win-bg.exe)
+foreach ($optDaemon in $selectedOptionalDaemons) {
+    $optExePath = Join-Path $resolvedBinDir $optDaemon.exeName
+    Register-WinTurboDaemonTask `
+        -DaemonTaskName $optDaemon.taskName `
+        -Description $optDaemon.description `
+        -BgLauncherExe $winBgExe `
+        -LogPath (Join-Path $logsDir "$($optDaemon.taskName).log") `
+        -ExePath $optExePath `
+        -Arguments $optDaemon.arguments `
+        -WorkingDirectory $resolvedBinDir `
+        -ProcessName $optDaemon.processName `
+        -SkipStart:$SkipDaemonStart
 }
 
-if (-not $SkipDaemonStart) {
-    $runningDaemon = Get-Process -Name "win-ui-daemon" -ErrorAction SilentlyContinue
-    if (-not $runningDaemon) {
-        if ($PSCmdlet.ShouldProcess($winUiDaemonExe, "Start win-ui-daemon.exe")) {
-            Start-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
-            Start-Sleep -Milliseconds 300
-            $runningAfterTask = Get-Process -Name "win-ui-daemon" -ErrorAction SilentlyContinue
-            if (-not $runningAfterTask) {
-                Start-Process -FilePath $winUiDaemonExe -WorkingDirectory $resolvedBinDir -WindowStyle Hidden
+# 7. Wire WinTurbo.psm1 into $PROFILE.CurrentUserAllHosts (fenced, reversible)
+if (-not $SkipProfile) {
+    $localPsm1 = Join-Path $installScriptsDir "WinTurbo.psm1"
+    if (Test-Path -LiteralPath $localPsm1) {
+        if ($PSCmdlet.ShouldProcess($psProfilePath, "Add WinTurbo.psm1 fenced import block to PowerShell profile")) {
+            try {
+                $profDir = Split-Path -Parent $psProfilePath
+                if (-not [string]::IsNullOrWhiteSpace($profDir) -and -not (Test-Path -LiteralPath $profDir)) {
+                    New-Item -ItemType Directory -Path $profDir -Force -ErrorAction Stop | Out-Null
+                }
+                if (-not [string]::IsNullOrWhiteSpace($profDir) -and -not (Test-Path -LiteralPath $profDir)) {
+                    throw [System.IO.DirectoryNotFoundException]::new("Profile directory could not be created (possibly blocked by Controlled Folder Access): $profDir")
+                }
+                $escapedPsm1 = $localPsm1.Replace("'", "''")
+                $fencedBlock = @(
+                    "# >>> WinTurbo >>>",
+                    "if (Test-Path -LiteralPath '$escapedPsm1') {",
+                    "    Import-Module -Name '$escapedPsm1' -DisableNameChecking -ErrorAction SilentlyContinue",
+                    "    if (Get-Command Enable-WinTurboAliases -ErrorAction SilentlyContinue) { Enable-WinTurboAliases }",
+                    "}",
+                    "# <<< WinTurbo <<<"
+                ) -join "`r`n"
+
+                $existingProfile = if (Test-Path -LiteralPath $psProfilePath) {
+                    [System.IO.File]::ReadAllText($psProfilePath, [System.Text.Encoding]::UTF8)
+                }
+                else {
+                    ""
+                }
+
+                $pattern = '(?s)# >>> WinTurbo >>>.*?# <<< WinTurbo <<<'
+                if ($existingProfile -match $pattern) {
+                    $updatedProfile = [System.Text.RegularExpressions.Regex]::Replace($existingProfile, $pattern, $fencedBlock)
+                }
+                elseif ([string]::IsNullOrWhiteSpace($existingProfile)) {
+                    $updatedProfile = $fencedBlock + "`r`n"
+                }
+                else {
+                    $trimmedEnd = $existingProfile.TrimEnd("`r", "`n")
+                    $updatedProfile = $trimmedEnd + "`r`n`r`n" + $fencedBlock + "`r`n"
+                }
+
+                [System.IO.File]::WriteAllText($psProfilePath, $updatedProfile, [System.Text.UTF8Encoding]::new($false))
+                Write-Host "[PROFILE] Wired WinTurbo.psm1 in $psProfilePath"
             }
-            Write-Host "[DAEMON] win-ui-daemon.exe launched"
+            catch {
+                Write-Warning "[PROFILE] Could not update $psProfilePath ($($_.Exception.Message)); continuing."
+            }
         }
     }
-    else {
-        Write-Host "[DAEMON] win-ui-daemon.exe already running"
-    }
+}
+
+# 8. Create Desktop Revert-BetterW10 launcher unless -SkipDesktopRevert
+if (-not $SkipDesktopRevert) {
+    $localRollbackScript = Join-Path $installScriptsDir "rollback.ps1"
+    Install-DesktopRevertKit `
+        -RevertDir $desktopRevertDir `
+        -LocalRollbackScript $localRollbackScript `
+        -InstallRoot $installRoot
 }
 
 Write-Host "[DONE] WinTurbo OS integration deployed cleanly."

@@ -1,8 +1,10 @@
 #![cfg(windows)]
 
-use std::ffi::OsString;
+use std::ffi::{c_void, OsString};
 use std::fs::{self, OpenOptions};
 use std::io::Read;
+use std::mem::size_of;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -27,9 +29,22 @@ use win_telemetry::{
     capture_snapshot, install_ctrl_handler, run_tui, OwnedPdhQuery, SortColumn, TelemetryError,
     TuiConfig,
 };
+use windows::core::{PCWSTR, PWSTR};
+use windows::Win32::Foundation::{
+    ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_NO_MORE_FILES, HANDLE,
+};
 use windows::Win32::Storage::FileSystem::{
-    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_SEQUENTIAL_SCAN, FILE_SHARE_DELETE, FILE_SHARE_READ,
-    FILE_SHARE_WRITE,
+    FindClose, FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW, FindNextFileW,
+    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_SEQUENTIAL_SCAN,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FIND_FIRST_EX_LARGE_FETCH,
+    WIN32_FIND_DATAW,
+};
+use windows::Win32::System::Services::{
+    CloseServiceHandle, EnumServicesStatusExW, OpenSCManagerW, ENUM_SERVICE_STATUS_PROCESSW,
+    SC_ENUM_PROCESS_INFO, SC_HANDLE, SC_MANAGER_ENUMERATE_SERVICE, SERVICE_CONTINUE_PENDING,
+    SERVICE_PAUSED, SERVICE_PAUSE_PENDING, SERVICE_RUNNING, SERVICE_START_PENDING,
+    SERVICE_STATE_ALL, SERVICE_STATUS_CURRENT_STATE, SERVICE_STOPPED, SERVICE_STOP_PENDING,
+    SERVICE_WIN32,
 };
 
 const HASH_STREAM_BUF_BYTES: usize = 4 * 1024 * 1024;
@@ -443,6 +458,7 @@ pub fn hash_path(path: &Path, algo: HashAlgo, threads: Option<usize>) -> ShimRes
 
 const KNOWN_APPLETS: &[&str] = &[
     "hash", "zip", "unzip", "pack", "unpack", "find", "grep", "rm", "dupes", "copy", "top", "sys",
+    "ps", "svc", "du",
 ];
 
 /// Resolves `argv[0]` for BusyBox-style multicall invocation (e.g. `wt-hash.exe`, `hash.exe`).
@@ -492,7 +508,7 @@ where
 #[command(
     name = "wt",
     version,
-    about = "WinTurbo unified multi-call Windows accelerator (hash, zip/unzip, pack/unpack, find, grep, rm, dupes, copy, top, sys)"
+    about = "WinTurbo unified multi-call Windows accelerator (hash, zip/unzip, pack/unpack, find, grep, rm, dupes, copy, top, sys, ps, svc, du)"
 )]
 pub struct Cli {
     #[command(subcommand)]
@@ -730,6 +746,47 @@ pub enum Commands {
         #[arg(long)]
         json: bool,
     },
+
+    /// Instant NtQuerySystemInformation(5) process list (zero PDH/sleep overhead).
+    Ps {
+        /// Optional case-insensitive substring filter on process image name.
+        #[arg(long)]
+        filter: Option<String>,
+        /// Maximum number of processes to display (0 = all).
+        #[arg(long, default_value_t = 50)]
+        top: usize,
+        /// Sort order (mem|handles|pid).
+        #[arg(long, value_enum, default_value_t = PsSort::Mem)]
+        sort: PsSort,
+        /// Emit structured JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Fast Win32 Service Control Manager enumerator (replaces Get-Service/CIM).
+    Svc {
+        /// Filter services by state (running|stopped|all).
+        #[arg(long, value_enum, default_value_t = SvcStateFilter::All)]
+        state: SvcStateFilter,
+        /// Optional case-insensitive substring filter on service name or display name.
+        #[arg(long)]
+        filter: Option<String>,
+        /// Emit structured JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Parallel Win32 directory disk-usage analyzer with reparse-point safety.
+    Du {
+        /// Target file or directory path.
+        path: PathBuf,
+        /// Maximum directory depth to display (totals always include deeper subtrees).
+        #[arg(long, default_value_t = 1)]
+        max_depth: usize,
+        /// Emit structured JSON output.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 pub fn run_from_args<I, S>(args: I) -> ShimResult<()>
@@ -899,6 +956,22 @@ where
             Ok(())
         }
         Commands::Sys { top, json } => cmd_sys(top, json),
+        Commands::Ps {
+            filter,
+            top,
+            sort,
+            json,
+        } => cmd_ps(filter.as_deref(), top, sort, json),
+        Commands::Svc {
+            state,
+            filter,
+            json,
+        } => cmd_svc(state, filter.as_deref(), json),
+        Commands::Du {
+            path,
+            max_depth,
+            json,
+        } => cmd_du(&path, max_depth, json),
     }
 }
 
@@ -1215,6 +1288,680 @@ fn cmd_sys(top: usize, json: bool) -> ShimResult<()> {
     Ok(())
 }
 
+// ============================================================================
+// Instant CIM-Free Process List (`wt ps`)
+// ============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PsSort {
+    Mem,
+    Handles,
+    Pid,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PsEntry {
+    pub pid: u32,
+    pub name: String,
+    pub threads: u32,
+    pub handles: u32,
+    pub private_working_set_bytes: u64,
+    pub private_working_set_mb: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PsReport {
+    pub total_processes: usize,
+    pub matched_processes: usize,
+    pub total_threads: u64,
+    pub total_handles: u64,
+    pub total_private_working_set_bytes: u64,
+    pub query_elapsed_us: u64,
+    pub elapsed_ms: f64,
+    pub sort: PsSort,
+    pub filter: Option<String>,
+    pub processes: Vec<PsEntry>,
+}
+
+pub fn list_processes(filter: Option<&str>, top: usize, sort: PsSort) -> ShimResult<PsReport> {
+    let t0 = Instant::now();
+    // Use NtQuerySystemInformation(5) directly with no PDH query or warmup sleep.
+    let snap = capture_snapshot(None, 16_384)?;
+    let needle = filter
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+
+    #[allow(clippy::unnecessary_cast)]
+    let mut processes: Vec<PsEntry> = snap
+        .top_processes
+        .into_iter()
+        .filter(|p| match &needle {
+            Some(pat) => p.name.to_ascii_lowercase().contains(pat),
+            None => true,
+        })
+        .map(|p| {
+            let priv_ws = p.private_working_set_bytes as u64;
+            PsEntry {
+                pid: p.pid as u32,
+                name: p.name,
+                threads: p.threads as u32,
+                handles: p.handles as u32,
+                private_working_set_bytes: priv_ws,
+                private_working_set_mb: priv_ws as f64 / (1024.0 * 1024.0),
+            }
+        })
+        .collect();
+
+    let matched_processes = processes.len();
+
+    match sort {
+        PsSort::Mem => processes.sort_by(|a, b| {
+            b.private_working_set_bytes
+                .cmp(&a.private_working_set_bytes)
+                .then_with(|| a.pid.cmp(&b.pid))
+        }),
+        PsSort::Handles => processes.sort_by(|a, b| {
+            b.handles
+                .cmp(&a.handles)
+                .then_with(|| a.pid.cmp(&b.pid))
+        }),
+        PsSort::Pid => processes.sort_by_key(|p| p.pid),
+    }
+
+    if top > 0 && processes.len() > top {
+        processes.truncate(top);
+    }
+
+    #[allow(clippy::unnecessary_cast)]
+    Ok(PsReport {
+        total_processes: snap.process_count as usize,
+        matched_processes,
+        total_threads: snap.total_threads as u64,
+        total_handles: snap.total_handles as u64,
+        total_private_working_set_bytes: snap.total_private_working_set_bytes as u64,
+        query_elapsed_us: snap.query_elapsed_us as u64,
+        elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        sort,
+        filter: needle,
+        processes,
+    })
+}
+
+fn cmd_ps(filter: Option<&str>, top: usize, sort: PsSort, json: bool) -> ShimResult<()> {
+    let report = list_processes(filter, top, sort)?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!(
+            "procs={} matched={} threads={} handles={} priv_ws={:.1} MiB elapsed={:.2} ms",
+            report.total_processes,
+            report.matched_processes,
+            report.total_threads,
+            report.total_handles,
+            report.total_private_working_set_bytes as f64 / (1024.0 * 1024.0),
+            report.elapsed_ms,
+        );
+        println!(
+            "{:<8} {:<30} {:>10} {:>8} {:>8}",
+            "PID", "IMAGE", "PRIV_WS_MB", "THREADS", "HANDLES"
+        );
+        for p in &report.processes {
+            println!(
+                "{:<8} {:<30} {:>10.2} {:>8} {:>8}",
+                p.pid,
+                p.name.chars().take(30).collect::<String>(),
+                p.private_working_set_mb,
+                p.threads,
+                p.handles,
+            );
+        }
+    }
+    Ok(())
+}
+
+// ============================================================================
+// Fast Win32 Service Enumerator (`wt svc`)
+// ============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SvcStateFilter {
+    Running,
+    Stopped,
+    All,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServiceEntry {
+    pub name: String,
+    pub display_name: String,
+    pub state: String,
+    pub pid: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SvcReport {
+    pub total_services: usize,
+    pub matched_services: usize,
+    pub state_filter: SvcStateFilter,
+    pub filter: Option<String>,
+    pub elapsed_ms: f64,
+    pub services: Vec<ServiceEntry>,
+}
+
+struct ScHandleGuard(SC_HANDLE);
+
+impl Drop for ScHandleGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            // SAFETY: `self.0` is an exclusively owned SCM handle from OpenSCManagerW.
+            let _ = unsafe { CloseServiceHandle(self.0) };
+        }
+    }
+}
+
+unsafe fn pwstr_to_string_lossy(ptr: PWSTR) -> String {
+    if ptr.is_null() {
+        return String::new();
+    }
+    // SAFETY: Caller guarantees `ptr` points to a valid null-terminated UTF-16 buffer.
+    let wide = unsafe { ptr.as_wide() };
+    String::from_utf16_lossy(wide)
+}
+
+fn service_state_name(state: SERVICE_STATUS_CURRENT_STATE) -> &'static str {
+    match state {
+        SERVICE_STOPPED => "stopped",
+        SERVICE_START_PENDING => "start_pending",
+        SERVICE_STOP_PENDING => "stop_pending",
+        SERVICE_RUNNING => "running",
+        SERVICE_CONTINUE_PENDING => "continue_pending",
+        SERVICE_PAUSE_PENDING => "pause_pending",
+        SERVICE_PAUSED => "paused",
+        _ => "unknown",
+    }
+}
+
+pub fn list_services(state_filter: SvcStateFilter, filter: Option<&str>) -> ShimResult<SvcReport> {
+    let t0 = Instant::now();
+    // SAFETY: Passing null machine/database opens the local active SCM database with enumerate rights.
+    let raw_sc = unsafe {
+        OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_ENUMERATE_SERVICE)
+    }
+    .map_err(|e| ShimError::Io(std::io::Error::other(format!("OpenSCManagerW failed: {e}"))))?;
+    let sc_mgr = ScHandleGuard(raw_sc);
+
+    let mut resume_handle: u32 = 0;
+    let mut buf_words: Vec<u64> = vec![0u64; 8192]; // 64 KiB, 8-byte aligned
+    let mut all_services: Vec<ServiceEntry> = Vec::new();
+
+    for _ in 0..64 {
+        let mut bytes_needed: u32 = 0;
+        let mut services_returned: u32 = 0;
+        let buf_byte_len = buf_words.len() * size_of::<u64>();
+
+        // SAFETY: `buf_words` is valid writable memory of `buf_byte_len` bytes,
+        // `sc_mgr.0` is a valid SCM handle, and all output pointers are valid.
+        let call_res = unsafe {
+            let byte_slice = std::slice::from_raw_parts_mut(
+                buf_words.as_mut_ptr().cast::<u8>(),
+                buf_byte_len,
+            );
+            EnumServicesStatusExW(
+                sc_mgr.0,
+                SC_ENUM_PROCESS_INFO,
+                SERVICE_WIN32,
+                SERVICE_STATE_ALL,
+                Some(byte_slice),
+                &mut bytes_needed,
+                &mut services_returned,
+                Some(&mut resume_handle),
+                PCWSTR::null(),
+            )
+        };
+
+        let more_data = match call_res {
+            Ok(()) => false,
+            Err(ref e) if e.code() == ERROR_MORE_DATA.to_hresult() => true,
+            Err(e) => {
+                return Err(ShimError::Io(std::io::Error::other(format!(
+                    "EnumServicesStatusExW failed: {e}"
+                ))));
+            }
+        };
+
+        let count = services_returned as usize;
+        let struct_size = size_of::<ENUM_SERVICE_STATUS_PROCESSW>();
+        if count > 0 && count.saturating_mul(struct_size) <= buf_byte_len {
+            let base_ptr = buf_words.as_ptr().cast::<ENUM_SERVICE_STATUS_PROCESSW>();
+            for idx in 0..count {
+                // SAFETY: `idx < count` and `count * struct_size <= buf_byte_len`;
+                // `EnumServicesStatusExW` wrote `count` entries and their strings inside `buf_words`.
+                let entry = unsafe { std::ptr::read_unaligned(base_ptr.add(idx)) };
+                // SAFETY: `lpServiceName` and `lpDisplayName` are null-terminated UTF-16 strings
+                // located inside `buf_words` populated by `EnumServicesStatusExW`.
+                let (name, display_name) = unsafe {
+                    (
+                        pwstr_to_string_lossy(entry.lpServiceName),
+                        pwstr_to_string_lossy(entry.lpDisplayName),
+                    )
+                };
+                all_services.push(ServiceEntry {
+                    name,
+                    display_name,
+                    state: service_state_name(entry.ServiceStatusProcess.dwCurrentState)
+                        .to_string(),
+                    pid: entry.ServiceStatusProcess.dwProcessId,
+                });
+            }
+        }
+
+        if !more_data {
+            break;
+        }
+
+        let needed_bytes = (bytes_needed as usize).saturating_add(4096);
+        if needed_bytes > buf_byte_len {
+            let new_words = needed_bytes.div_ceil(size_of::<u64>());
+            buf_words.resize(new_words, 0);
+        } else if count == 0 {
+            let new_words = buf_words.len().saturating_mul(2);
+            buf_words.resize(new_words, 0);
+        }
+    }
+
+    let total_services = all_services.len();
+    let needle = filter
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+
+    let mut services: Vec<ServiceEntry> = all_services
+        .into_iter()
+        .filter(|s| match state_filter {
+            SvcStateFilter::All => true,
+            SvcStateFilter::Running => s.state == "running",
+            SvcStateFilter::Stopped => s.state == "stopped",
+        })
+        .filter(|s| match &needle {
+            Some(pat) => {
+                s.name.to_ascii_lowercase().contains(pat)
+                    || s.display_name.to_ascii_lowercase().contains(pat)
+            }
+            None => true,
+        })
+        .collect();
+
+    services.sort_by(|a, b| {
+        a.name
+            .to_ascii_lowercase()
+            .cmp(&b.name.to_ascii_lowercase())
+    });
+
+    let matched_services = services.len();
+    Ok(SvcReport {
+        total_services,
+        matched_services,
+        state_filter,
+        filter: needle,
+        elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        services,
+    })
+}
+
+fn cmd_svc(state: SvcStateFilter, filter: Option<&str>, json: bool) -> ShimResult<()> {
+    let report = list_services(state, filter)?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!(
+            "services={} matched={} elapsed={:.2} ms",
+            report.total_services, report.matched_services, report.elapsed_ms,
+        );
+        println!("{:<14} {:>7} {:<28} DISPLAY_NAME", "STATE", "PID", "NAME");
+        for s in &report.services {
+            println!(
+                "{:<14} {:>7} {:<28} {}",
+                s.state,
+                s.pid,
+                s.name.chars().take(28).collect::<String>(),
+                s.display_name,
+            );
+        }
+    }
+    Ok(())
+}
+
+// ============================================================================
+// Parallel Disk Usage Analyzer (`wt du`)
+// ============================================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DuEntry {
+    pub path: String,
+    pub depth: usize,
+    pub bytes: u64,
+    pub files: u64,
+    pub dirs: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DuReport {
+    pub root: String,
+    pub max_depth: usize,
+    pub total_bytes: u64,
+    pub total_files: u64,
+    pub total_dirs: u64,
+    pub reparse_skipped: u64,
+    pub errors: u64,
+    pub elapsed_ms: f64,
+    pub entries: Vec<DuEntry>,
+}
+
+struct FindHandleGuard(HANDLE);
+
+impl Drop for FindHandleGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            // SAFETY: `self.0` is an exclusively owned search handle from FindFirstFileExW.
+            let _ = unsafe { FindClose(self.0) };
+        }
+    }
+}
+
+struct DuWalkAgg {
+    bytes: u64,
+    files: u64,
+    dirs: u64,
+    reparse_skipped: u64,
+    errors: u64,
+    entries: Vec<DuEntry>,
+}
+
+fn find_data_name_slice(buf: &[u16; 260]) -> &[u16] {
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    &buf[..len]
+}
+
+fn is_dot_or_dotdot(name: &[u16]) -> bool {
+    (name.len() == 1 && name[0] == u16::from(b'.'))
+        || (name.len() == 2 && name[0] == u16::from(b'.') && name[1] == u16::from(b'.'))
+}
+
+fn to_find_pattern_wide(dir: &Path) -> Vec<u16> {
+    let mut wide: Vec<u16> = dir.as_os_str().encode_wide().collect();
+    // Apply extended-length prefix for long absolute drive paths to bypass MAX_PATH.
+    let needs_ext_prefix = wide.len() >= 240
+        && !(wide.len() >= 4
+            && wide[0] == u16::from(b'\\')
+            && wide[1] == u16::from(b'\\')
+            && wide[2] == u16::from(b'?')
+            && wide[3] == u16::from(b'\\'))
+        && wide.len() >= 3
+        && wide[1] == u16::from(b':')
+        && (wide[2] == u16::from(b'\\') || wide[2] == u16::from(b'/'));
+    if needs_ext_prefix {
+        let mut prefixed = Vec::with_capacity(wide.len() + 7);
+        for b in b"\\\\?\\" {
+            prefixed.push(u16::from(*b));
+        }
+        for ch in wide {
+            prefixed.push(if ch == u16::from(b'/') {
+                u16::from(b'\\')
+            } else {
+                ch
+            });
+        }
+        wide = prefixed;
+    }
+    if !matches!(wide.last().copied(), Some(c) if c == u16::from(b'\\') || c == u16::from(b'/')) {
+        wide.push(u16::from(b'\\'));
+    }
+    wide.push(u16::from(b'*'));
+    wide.push(0);
+    wide
+}
+
+fn walk_dir_du(dir: &Path, depth: usize, max_depth: usize) -> DuWalkAgg {
+    let pattern_wide = to_find_pattern_wide(dir);
+    let mut find_data = WIN32_FIND_DATAW::default();
+
+    // SAFETY: `pattern_wide` is null-terminated UTF-16 and `find_data` is a valid WIN32_FIND_DATAW.
+    let first_res = unsafe {
+        FindFirstFileExW(
+            PCWSTR(pattern_wide.as_ptr()),
+            FindExInfoBasic,
+            (&mut find_data as *mut WIN32_FIND_DATAW).cast::<c_void>(),
+            FindExSearchNameMatch,
+            None,
+            FIND_FIRST_EX_LARGE_FETCH,
+        )
+    };
+
+    let guard = match first_res {
+        Ok(h) => FindHandleGuard(h),
+        Err(e) => {
+            let err_count = if e.code() == ERROR_FILE_NOT_FOUND.to_hresult() {
+                0
+            } else {
+                1
+            };
+            let mut entries = Vec::new();
+            if depth <= max_depth {
+                entries.push(DuEntry {
+                    path: dir.display().to_string(),
+                    depth,
+                    bytes: 0,
+                    files: 0,
+                    dirs: 0,
+                });
+            }
+            return DuWalkAgg {
+                bytes: 0,
+                files: 0,
+                dirs: 0,
+                reparse_skipped: 0,
+                errors: err_count,
+                entries,
+            };
+        }
+    };
+
+    let mut local_bytes = 0u64;
+    let mut local_files = 0u64;
+    let mut local_dirs = 0u64;
+    let mut local_reparse_skipped = 0u64;
+    let mut local_errors = 0u64;
+    let mut subdirs: Vec<PathBuf> = Vec::new();
+
+    loop {
+        let name_slice = find_data_name_slice(&find_data.cFileName);
+        if !name_slice.is_empty() && !is_dot_or_dotdot(name_slice) {
+            let attrs = find_data.dwFileAttributes;
+            if (attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 {
+                // Skip NTFS junctions/symlinks to prevent directory cycles and double-counting.
+                local_reparse_skipped = local_reparse_skipped.saturating_add(1);
+            } else if (attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0 {
+                local_dirs = local_dirs.saturating_add(1);
+                subdirs.push(dir.join(OsString::from_wide(name_slice)));
+            } else {
+                let size =
+                    (u64::from(find_data.nFileSizeHigh) << 32) | u64::from(find_data.nFileSizeLow);
+                local_bytes = local_bytes.saturating_add(size);
+                local_files = local_files.saturating_add(1);
+            }
+        }
+
+        // SAFETY: `guard.0` is an active FindFirstFileExW handle and `find_data` is valid writable memory.
+        match unsafe { FindNextFileW(guard.0, &mut find_data) } {
+            Ok(()) => {}
+            Err(e) if e.code() == ERROR_NO_MORE_FILES.to_hresult() => break,
+            Err(_) => {
+                local_errors = local_errors.saturating_add(1);
+                break;
+            }
+        }
+    }
+    drop(guard);
+
+    let child_aggs: Vec<DuWalkAgg> = subdirs
+        .into_par_iter()
+        .map(|sub| walk_dir_du(&sub, depth + 1, max_depth))
+        .collect();
+
+    let mut total_bytes = local_bytes;
+    let mut total_files = local_files;
+    let mut total_dirs = local_dirs;
+    let mut total_reparse_skipped = local_reparse_skipped;
+    let mut total_errors = local_errors;
+    let mut entries = Vec::new();
+
+    for agg in child_aggs {
+        total_bytes = total_bytes.saturating_add(agg.bytes);
+        total_files = total_files.saturating_add(agg.files);
+        total_dirs = total_dirs.saturating_add(agg.dirs);
+        total_reparse_skipped = total_reparse_skipped.saturating_add(agg.reparse_skipped);
+        total_errors = total_errors.saturating_add(agg.errors);
+        entries.extend(agg.entries);
+    }
+
+    if depth <= max_depth {
+        entries.push(DuEntry {
+            path: dir.display().to_string(),
+            depth,
+            bytes: total_bytes,
+            files: total_files,
+            dirs: total_dirs,
+        });
+    }
+
+    DuWalkAgg {
+        bytes: total_bytes,
+        files: total_files,
+        dirs: total_dirs,
+        reparse_skipped: total_reparse_skipped,
+        errors: total_errors,
+        entries,
+    }
+}
+
+pub fn disk_usage(path: &Path, max_depth: usize) -> ShimResult<DuReport> {
+    let t0 = Instant::now();
+    let meta = fs::symlink_metadata(path)?;
+    let root_str = path.display().to_string();
+
+    if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 {
+        return Ok(DuReport {
+            root: root_str.clone(),
+            max_depth,
+            total_bytes: 0,
+            total_files: 0,
+            total_dirs: 0,
+            reparse_skipped: 1,
+            errors: 0,
+            elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            entries: vec![DuEntry {
+                path: root_str,
+                depth: 0,
+                bytes: 0,
+                files: 0,
+                dirs: 0,
+            }],
+        });
+    }
+
+    if meta.is_file() {
+        let len = meta.len();
+        return Ok(DuReport {
+            root: root_str.clone(),
+            max_depth,
+            total_bytes: len,
+            total_files: 1,
+            total_dirs: 0,
+            reparse_skipped: 0,
+            errors: 0,
+            elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            entries: vec![DuEntry {
+                path: root_str,
+                depth: 0,
+                bytes: len,
+                files: 1,
+                dirs: 0,
+            }],
+        });
+    }
+
+    if !meta.is_dir() {
+        return Err(ShimError::InvalidArgument(format!(
+            "path is neither a file nor directory: {}",
+            path.display()
+        )));
+    }
+
+    let mut agg = walk_dir_du(path, 0, max_depth);
+    agg.entries
+        .sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.path.cmp(&b.path)));
+
+    Ok(DuReport {
+        root: root_str,
+        max_depth,
+        total_bytes: agg.bytes,
+        total_files: agg.files,
+        total_dirs: agg.dirs,
+        reparse_skipped: agg.reparse_skipped,
+        errors: agg.errors,
+        elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        entries: agg.entries,
+    })
+}
+
+fn format_bytes_human(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GIB {
+        format!("{:.2} GiB", b / GIB)
+    } else if b >= MIB {
+        format!("{:.2} MiB", b / MIB)
+    } else if b >= KIB {
+        format!("{:.1} KiB", b / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn cmd_du(path: &Path, max_depth: usize, json: bool) -> ShimResult<()> {
+    let report = disk_usage(path, max_depth)?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!(
+            "root={} | total={} ({} files, {} dirs, reparse_skipped={}, errors={}) | elapsed={:.2} ms",
+            report.root,
+            format_bytes_human(report.total_bytes),
+            report.total_files,
+            report.total_dirs,
+            report.reparse_skipped,
+            report.errors,
+            report.elapsed_ms,
+        );
+        println!("{:>12} {:>8} {:>7}  PATH", "SIZE", "FILES", "DIRS");
+        for e in &report.entries {
+            println!(
+                "{:>12} {:>8} {:>7}  {}",
+                format_bytes_human(e.bytes),
+                e.files,
+                e.dirs,
+                e.path,
+            );
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1423,5 +2170,121 @@ mod tests {
             "3",
         ]));
         assert!(parse_check.is_ok());
+
+        assert!(Cli::try_parse_from(resolve_multicall_args([
+            "wt.exe", "ps", "--filter", "svchost", "--top", "10", "--sort", "handles", "--json",
+        ]))
+        .is_ok());
+        assert!(Cli::try_parse_from(resolve_multicall_args([
+            "wt-ps.exe",
+            "--sort",
+            "pid",
+            "--json",
+        ]))
+        .is_ok());
+        assert!(Cli::try_parse_from(resolve_multicall_args([
+            "wt.exe", "svc", "--state", "running", "--filter", "win", "--json",
+        ]))
+        .is_ok());
+        assert!(Cli::try_parse_from(resolve_multicall_args([
+            "wt-svc.exe",
+            "--state",
+            "stopped",
+        ]))
+        .is_ok());
+        assert!(Cli::try_parse_from(resolve_multicall_args([
+            "wt.exe",
+            "du",
+            "C:\\Windows",
+            "--max-depth",
+            "2",
+            "--json",
+        ]))
+        .is_ok());
+        assert!(Cli::try_parse_from(resolve_multicall_args([
+            "wt-du.exe",
+            ".",
+            "--max-depth",
+            "0",
+        ]))
+        .is_ok());
+    }
+
+    #[test]
+    fn ps_lists_current_process_and_sorts() {
+        let my_pid = std::process::id();
+        let by_pid = list_processes(None, 0, PsSort::Pid).expect("ps by pid");
+        assert!(by_pid.total_processes > 0);
+        assert!(by_pid.processes.iter().any(|p| p.pid == my_pid));
+        assert!(by_pid.processes.windows(2).all(|w| w[0].pid <= w[1].pid));
+
+        let by_mem = list_processes(None, 5, PsSort::Mem).expect("ps by mem");
+        assert!(!by_mem.processes.is_empty());
+        assert!(by_mem.processes.len() <= 5);
+        assert!(by_mem
+            .processes
+            .windows(2)
+            .all(|w| w[0].private_working_set_bytes >= w[1].private_working_set_bytes));
+
+        let by_handles = list_processes(None, 5, PsSort::Handles).expect("ps by handles");
+        assert!(by_handles
+            .processes
+            .windows(2)
+            .all(|w| w[0].handles >= w[1].handles));
+    }
+
+    #[test]
+    fn svc_enumerates_win32_services_and_filters() {
+        let all = list_services(SvcStateFilter::All, None).expect("svc all");
+        assert!(all.total_services > 0);
+        assert_eq!(all.matched_services, all.total_services);
+
+        let running = list_services(SvcStateFilter::Running, None).expect("svc running");
+        assert!(running.services.iter().all(|s| s.state == "running"));
+
+        let stopped = list_services(SvcStateFilter::Stopped, None).expect("svc stopped");
+        assert!(stopped.services.iter().all(|s| s.state == "stopped"));
+    }
+
+    #[test]
+    fn du_parallel_disk_usage_on_temp_dir() {
+        let tmp = TempDirGuard::new("du_tree");
+        let sub_a = tmp.path().join("sub_a");
+        let deep = sub_a.join("deep");
+        let sub_b = tmp.path().join("sub_b");
+        fs::create_dir_all(&deep).expect("create sub_a/deep");
+        fs::create_dir_all(&sub_b).expect("create sub_b");
+
+        fs::write(tmp.path().join("root.txt"), vec![0x11u8; 512]).expect("write root.txt");
+        fs::write(sub_a.join("file1.bin"), vec![0x22u8; 4096]).expect("write file1.bin");
+        fs::write(deep.join("file2.bin"), vec![0x33u8; 2048]).expect("write file2.bin");
+        fs::write(sub_b.join("file3.bin"), vec![0x44u8; 1024]).expect("write file3.bin");
+
+        let expected_total = 512 + 4096 + 2048 + 1024;
+        let rep_d1 = disk_usage(tmp.path(), 1).expect("du max_depth=1");
+        assert_eq!(rep_d1.total_bytes, expected_total);
+        assert_eq!(rep_d1.total_files, 4);
+        assert_eq!(rep_d1.total_dirs, 3);
+        assert_eq!(rep_d1.errors, 0);
+        assert_eq!(rep_d1.entries.len(), 3); // root + sub_a + sub_b
+        assert!(rep_d1.entries.iter().all(|e| e.depth <= 1));
+
+        let sub_a_str = sub_a.display().to_string();
+        let sub_a_entry = rep_d1
+            .entries
+            .iter()
+            .find(|e| e.path == sub_a_str)
+            .expect("sub_a entry");
+        assert_eq!(sub_a_entry.bytes, 4096 + 2048);
+
+        let rep_d2 = disk_usage(tmp.path(), 2).expect("du max_depth=2");
+        assert_eq!(rep_d2.entries.len(), 4); // includes sub_a/deep
+        let deep_str = deep.display().to_string();
+        let deep_entry = rep_d2
+            .entries
+            .iter()
+            .find(|e| e.path == deep_str)
+            .expect("deep entry");
+        assert_eq!(deep_entry.bytes, 2048);
     }
 }

@@ -11,5 +11,7 @@
 *.evtx.tmp
 benchmarks/results/*.tmp
 .swarm/
+.neon/
+.neon_artifacts/
 __pycache__/
 *.pyc

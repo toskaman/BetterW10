@@ -1,0 +1,432 @@
+{
+    "schema_version":  1,
+    "system":  {
+                   "timestamp_utc":  "2026-12-02T18:00:33.5344222Z",
+                   "hostname":  "DESKTOP-8AQOOHB",
+                   "manufacturer":  "Acer",
+                   "model":  "Aspire ES1-731",
+                   "total_ram_gb":  3.91,
+                   "cpu_name":  "Intel(R) Celeron(R) CPU  N3060  @ 1.60GHz",
+                   "cpu_cores":  2,
+                   "cpu_logical":  2,
+                   "cpu_max_clock_mhz":  1601,
+                   "os_caption":  "Microsoft Windows 10 Entreprise LTSC",
+                   "os_version":  "10.0.17763",
+                   "os_build":  "17763",
+                   "os_arch":  "64 bits",
+                   "ps_version":  "5.1.17763.9376",
+                   "bin_dir":  "C:\\win-turbo\\bin",
+                   "runs":  5
+               },
+    "benchmarks":  [
+                       {
+                           "id":  "file_search",
+                           "label":  "File Search (*.dll)",
+                           "status":  "ok",
+                           "error":  null,
+                           "native_cmd":  "cmd /c \"dir /s /b C:\\Windows\\System32\\*.dll \u003enul\"",
+                           "rust_cmd":  "ntfs-index.exe query -p \".dll\" -l 200 --json",
+                           "native":  {
+                                          "runs":  5,
+                                          "p50_ms":  1020.345,
+                                          "p95_ms":  1025.555,
+                                          "min_ms":  1009.517,
+                                          "max_ms":  1026.707,
+                                          "samples_ms":  [
+                                                             1026.707,
+                                                             1020.345,
+                                                             1017.891,
+                                                             1009.517,
+                                                             1020.946
+                                                         ]
+                                      },
+                           "rust":  {
+                                        "runs":  5,
+                                        "p50_ms":  92.58,
+                                        "p95_ms":  97.252,
+                                        "min_ms":  91.931,
+                                        "max_ms":  98.158,
+                                        "samples_ms":  [
+                                                           93.627,
+                                                           98.158,
+                                                           92.58,
+                                                           91.931,
+                                                           92.299
+                                                       ]
+                                    },
+                           "speedup":  11.02,
+                           "speedup_p95":  10.55
+                       },
+                       {
+                           "id":  "log_search",
+                           "label":  "Log Search (10 MiB / 200k lines)",
+                           "status":  "ok",
+                           "error":  null,
+                           "native_cmd":  "findstr /I \"ERROR\" sample.log \u003enul",
+                           "rust_cmd":  "fast-parse.exe search sample.log \"ERROR\" --count-only --json",
+                           "native":  {
+                                          "runs":  5,
+                                          "p50_ms":  146.504,
+                                          "p95_ms":  155.181,
+                                          "min_ms":  144.055,
+                                          "max_ms":  156.349,
+                                          "samples_ms":  [
+                                                             150.508,
+                                                             144.055,
+                                                             145.704,
+                                                             146.504,
+                                                             156.349
+                                                         ]
+                                      },
+                           "rust":  {
+                                        "runs":  5,
+                                        "p50_ms":  55.024,
+                                        "p95_ms":  66.498,
+                                        "min_ms":  54.635,
+                                        "max_ms":  68.987,
+                                        "samples_ms":  [
+                                                           54.635,
+                                                           56.543,
+                                                           55.024,
+                                                           54.91,
+                                                           68.987
+                                                       ]
+                                    },
+                           "speedup":  2.66,
+                           "speedup_p95":  2.33
+                       },
+                       {
+                           "id":  "telemetry",
+                           "label":  "Telemetry (OS + Top 20 procs)",
+                           "status":  "ok",
+                           "error":  null,
+                           "native_cmd":  "Get-CimInstance Win32_OperatingSystem; Get-Process | Select -First 20",
+                           "rust_cmd":  "win-telemetry.exe snapshot --top 20 --json",
+                           "native":  {
+                                          "runs":  5,
+                                          "p50_ms":  87.743,
+                                          "p95_ms":  89.624,
+                                          "min_ms":  86.35,
+                                          "max_ms":  89.717,
+                                          "samples_ms":  [
+                                                             89.717,
+                                                             87.743,
+                                                             89.254,
+                                                             86.724,
+                                                             86.35
+                                                         ]
+                                      },
+                           "rust":  {
+                                        "runs":  5,
+                                        "p50_ms":  47.201,
+                                        "p95_ms":  49.305,
+                                        "min_ms":  46.129,
+                                        "max_ms":  49.522,
+                                        "samples_ms":  [
+                                                           47.057,
+                                                           47.201,
+                                                           49.522,
+                                                           46.129,
+                                                           48.439
+                                                       ]
+                                    },
+                           "speedup":  1.86,
+                           "speedup_p95":  1.82
+                       },
+                       {
+                           "id":  "hash_sha256",
+                           "label":  "Hash 16 MiB (SHA-256)",
+                           "status":  "ok",
+                           "error":  null,
+                           "native_cmd":  "Get-FileHash -Algorithm SHA256",
+                           "rust_cmd":  "wt.exe hash test16m.bin --algo sha256 --json",
+                           "native":  {
+                                          "runs":  5,
+                                          "p50_ms":  370.622,
+                                          "p95_ms":  371.06,
+                                          "min_ms":  369.039,
+                                          "max_ms":  371.089,
+                                          "samples_ms":  [
+                                                             370.622,
+                                                             371.089,
+                                                             370.944,
+                                                             369.039,
+                                                             369.828
+                                                         ]
+                                      },
+                           "rust":  {
+                                        "runs":  5,
+                                        "p50_ms":  347.342,
+                                        "p95_ms":  357.159,
+                                        "min_ms":  346.231,
+                                        "max_ms":  359.543,
+                                        "samples_ms":  [
+                                                           346.231,
+                                                           359.543,
+                                                           347.625,
+                                                           347.342,
+                                                           346.502
+                                                       ]
+                                    },
+                           "speedup":  1.07,
+                           "speedup_p95":  1.04
+                       },
+                       {
+                           "id":  "hash_blake3",
+                           "label":  "Hash 16 MiB (BLAKE3 vs SHA-256)",
+                           "status":  "ok",
+                           "error":  null,
+                           "native_cmd":  "Get-FileHash -Algorithm SHA256",
+                           "rust_cmd":  "wt.exe hash test16m.bin --algo blake3 --json",
+                           "native":  {
+                                          "runs":  5,
+                                          "p50_ms":  370.622,
+                                          "p95_ms":  371.06,
+                                          "min_ms":  369.039,
+                                          "max_ms":  371.089,
+                                          "samples_ms":  [
+                                                             370.622,
+                                                             371.089,
+                                                             370.944,
+                                                             369.039,
+                                                             369.828
+                                                         ]
+                                      },
+                           "rust":  {
+                                        "runs":  5,
+                                        "p50_ms":  107.719,
+                                        "p95_ms":  108.735,
+                                        "min_ms":  107.309,
+                                        "max_ms":  108.944,
+                                        "samples_ms":  [
+                                                           107.309,
+                                                           107.719,
+                                                           107.901,
+                                                           107.4,
+                                                           108.944
+                                                       ]
+                                    },
+                           "speedup":  3.44,
+                           "speedup_p95":  3.41
+                       },
+                       {
+                           "id":  "file_copy",
+                           "label":  "File Copy (16 MiB)",
+                           "status":  "ok",
+                           "error":  null,
+                           "native_cmd":  "robocopy /MT:4 test16m.bin",
+                           "rust_cmd":  "fast-copy.exe copy test16m.bin --json",
+                           "native":  {
+                                          "runs":  5,
+                                          "p50_ms":  140.676,
+                                          "p95_ms":  146.689,
+                                          "min_ms":  139.822,
+                                          "max_ms":  147.818,
+                                          "samples_ms":  [
+                                                             147.818,
+                                                             140.676,
+                                                             142.174,
+                                                             140.671,
+                                                             139.822
+                                                         ]
+                                      },
+                           "rust":  {
+                                        "runs":  5,
+                                        "p50_ms":  145.327,
+                                        "p95_ms":  153.507,
+                                        "min_ms":  143.797,
+                                        "max_ms":  155.025,
+                                        "samples_ms":  [
+                                                           143.797,
+                                                           155.025,
+                                                           144.297,
+                                                           147.434,
+                                                           145.327
+                                                       ]
+                                    },
+                           "speedup":  0.97,
+                           "speedup_p95":  0.96
+                       },
+                       {
+                           "id":  "archive_pack",
+                           "label":  "Archive Pack (16 MiB ZIP)",
+                           "status":  "ok",
+                           "error":  null,
+                           "native_cmd":  "Compress-Archive -Force",
+                           "rust_cmd":  "win-compress.exe pack test16m.bin out.zip",
+                           "native":  {
+                                          "runs":  5,
+                                          "p50_ms":  1892.888,
+                                          "p95_ms":  2116.606,
+                                          "min_ms":  1843.839,
+                                          "max_ms":  2156.022,
+                                          "samples_ms":  [
+                                                             1884.369,
+                                                             1892.888,
+                                                             1958.942,
+                                                             2156.022,
+                                                             1843.839
+                                                         ]
+                                      },
+                           "rust":  {
+                                        "runs":  5,
+                                        "p50_ms":  1354.913,
+                                        "p95_ms":  1359.696,
+                                        "min_ms":  1335.199,
+                                        "max_ms":  1359.866,
+                                        "samples_ms":  [
+                                                           1343.524,
+                                                           1335.199,
+                                                           1359.018,
+                                                           1354.913,
+                                                           1359.866
+                                                       ]
+                                    },
+                           "speedup":  1.4,
+                           "speedup_p95":  1.56
+                       }
+                   ],
+    "audits":  {
+                   "win_power_audit":  {
+                                           "name":  "win-power audit",
+                                           "status":  "ok",
+                                           "exit_code":  0,
+                                           "elapsed_ms":  43.923,
+                                           "data":  null,
+                                           "raw_output":  "Active scheme: WinTurbo Low-Latency (ca297d4b-fa53-42e1-b31c-4fa326890469)\nC-States preserved (IDLEDISABLE=0): true\n  - Processor Idle Disable (C-States Guardrail): current=Some(0), target=None [guardrail: untouched]\n  - Processor Core Parking Min Cores (CPMINCORES): current=Some(100), target=Some(100)\n  - Processor Energy Performance Preference (PERFEPP): current=Some(0), target=Some(0)\n  - AHCI Link Power Management (HIPM/DIPM): current=Some(0), target=Some(0)\n  - Primary NVMe Idle Timeout (ms): current=Some(3000), target=Some(3000)\n  - USB Selective Suspend (AC): current=Some(0), target=Some(0)"
+                                       },
+                   "win_net_audit":  {
+                                         "name":  "win-net audit",
+                                         "status":  "ok",
+                                         "exit_code":  0,
+                                         "elapsed_ms":  39.913,
+                                         "data":  null,
+                                         "raw_output":  "MMCSS NetworkThrottlingIndex: Some(4294967295)\nMMCSS SystemResponsiveness:   Some(0)\nConfigured IPv4 interfaces (1):\n  - {24dfe8a4-9919-415d-bb73-9b6f5eb3da04} (192.168.1.9): TCPNoDelay=Some(1), TcpAckFrequency=Some(1)"
+                                     },
+                   "win_io_boost_audit":  {
+                                              "name":  "win-io-boost audit",
+                                              "status":  "ok",
+                                              "exit_code":  0,
+                                              "elapsed_ms":  45.51,
+                                              "data":  null,
+                                              "raw_output":  "NTFS Volume (C) [\\\\.\\C:]\n  Note: FSCTL_GET_NTFS_VOLUME_DATA unavailable (non-NTFS or restricted volume: 0x80070001 - Fonction incorrecte.).\nRegistry (HKLM\\SYSTEM\\CurrentControlSet\\Control\\FileSystem)\n  NtfsDisable8dot3NameCreation: Some(1)\n  NtfsDisableLastAccessUpdate:  Some(2147483649)\n  NtfsMftZoneReservation:       Some(2)\n  - 8.3 short name creation is disabled on all volumes (1).\n  - Last-access timestamp updates are disabled (0x80000001).\n  - MFT zone reservation is elevated to level 2.\nProjFS (ProjectedFSLib.dll): available=false | ProjectedFSLib.dll is not installed or enabled (enable Windows Optional Feature `Client-ProjFS`)."
+                                          },
+                   "win_explorer_fix_audit":  {
+                                                  "name":  "win-explorer-fix audit",
+                                                  "status":  "ok",
+                                                  "exit_code":  0,
+                                                  "elapsed_ms":  57.151,
+                                                  "data":  null,
+                                                  "raw_output":  "FolderType=Some(\"NotSpecified\") (ok=true) BagMRU=Some(20000) (ok=true) MinAnimate=Some(\"0\") Transparency=Some(0)"
+                                              },
+                   "win_explorer_fix_shares":  {
+                                                   "name":  "win-explorer-fix scan-shares --json",
+                                                   "status":  "ok",
+                                                   "exit_code":  0,
+                                                   "elapsed_ms":  106.933,
+                                                   "data":  {
+                                                                "files_scanned":  45,
+                                                                "registry_keys_scanned":  8,
+                                                                "mapped_drives":  [
+
+                                                                                  ],
+                                                                "discovered_shares":  [
+                                                                                          {
+                                                                                              "unc":  "\\\\FREEBOX_SERVER\\DISQUE 5 1",
+                                                                                              "host":  "FREEBOX_SERVER",
+                                                                                              "share":  "DISQUE 5 1",
+                                                                                              "sources":  [
+                                                                                                              "C:\\Users\\LEPCPRO\\AppData\\Roaming\\Microsoft\\Windows\\Recent\\AutomaticDestinations\\f01b4d95cf55d32a.automaticDestinations-ms"
+                                                                                                          ],
+                                                                                              "reachable":  true,
+                                                                                              "probe_phase":  "ok",
+                                                                                              "dns_latency_ms":  19.001,
+                                                                                              "tcp_latency_ms":  2.1877,
+                                                                                              "probe_latency_ms":  21.3489,
+                                                                                              "resolved_ips":  [
+                                                                                                                   "192.168.1.254"
+                                                                                                               ],
+                                                                                              "probe_error":  null
+                                                                                          },
+                                                                                          {
+                                                                                              "unc":  "\\\\Freebox_Server\\Disque 5 1",
+                                                                                              "host":  "Freebox_Server",
+                                                                                              "share":  "Disque 5 1",
+                                                                                              "sources":  [
+                                                                                                              "C:\\Users\\LEPCPRO\\AppData\\Roaming\\Microsoft\\Windows\\Recent\\AutomaticDestinations\\f01b4d95cf55d32a.automaticDestinations-ms"
+                                                                                                          ],
+                                                                                              "reachable":  true,
+                                                                                              "probe_phase":  "ok",
+                                                                                              "dns_latency_ms":  19.001,
+                                                                                              "tcp_latency_ms":  2.1877,
+                                                                                              "probe_latency_ms":  21.3489,
+                                                                                              "resolved_ips":  [
+                                                                                                                   "192.168.1.254"
+                                                                                                               ],
+                                                                                              "probe_error":  null
+                                                                                          }
+                                                                                      ],
+                                                                "dead_share_count":  0,
+                                                                "dns_timeout_ms":  1200,
+                                                                "probe_timeout_ms":  150
+                                                            },
+                                                   "raw_output":  null
+                                               },
+                   "win_mem_status":  {
+                                          "name":  "win-mem status",
+                                          "status":  "ok",
+                                          "exit_code":  0,
+                                          "elapsed_ms":  40.916,
+                                          "data":  null,
+                                          "raw_output":  "load=42% avail=2287MB / 3999MB pagefile_avail=10567MB / 12191MB page_reads=511804 page_read_ios=68593"
+                                      },
+                   "win_guard_status":  {
+                                            "name":  "win-guard status",
+                                            "status":  "ok",
+                                            "exit_code":  0,
+                                            "elapsed_ms":  65.067,
+                                            "data":  null,
+                                            "raw_output":  "win-guard status\n  Idle time         : 331844 ms\n  Notification state: AcceptsNotifications (fullscreen/busy: false)\n  Total processes   : 85\n  Maintenance hogs  : 3 detected\n    - pid=3860   exe=WmiPrvSE.exe             ppl=Some(false) prio=normal io=Normal page=Normal eligible=true\n    - pid=4920   exe=WmiPrvSE.exe             ppl=Some(false) prio=normal io=Normal page=Normal eligible=true\n    - pid=4324   exe=TiWorker.exe             ppl=Some(false) prio=normal io=Normal page=Normal eligible=true"
+                                        },
+                   "win_scheduler_status":  {
+                                                "name":  "win-scheduler status",
+                                                "status":  "ok",
+                                                "exit_code":  0,
+                                                "elapsed_ms":  49.02,
+                                                "data":  null,
+                                                "raw_output":  "NT Timer: current=4992 (0.499 ms) | min=156250 (15.625 ms) | max=5000 (0.500 ms)\nForeground: hwnd=0x402F6 pid=3480 tid=1056 exe=cmd.exe prio=HIGH_PRIORITY_CLASS title=\"Bridge Agent [RUNNING: powershell -ExecutionPolicy Bypass ...] ├ö├╣├à PID 4040\""
+                                            }
+               },
+    "winturbo_state":  {
+                           "services":  [
+                                            {
+                                                "name":  "WinTurboIndex",
+                                                "display_name":  "WinTurbo NTFS USN Indexer",
+                                                "status":  "Running",
+                                                "start_type":  "Automatic"
+                                            }
+                                        ],
+                           "tasks":  [
+                                         {
+                                             "task_name":  "WinTurboGuard",
+                                             "task_path":  "\\",
+                                             "state":  "Running"
+                                         },
+                                         {
+                                             "task_name":  "WinTurboMem",
+                                             "task_path":  "\\",
+                                             "state":  "Running"
+                                         },
+                                         {
+                                             "task_name":  "WinTurboScheduler",
+                                             "task_path":  "\\",
+                                             "state":  "Running"
+                                         },
+                                         {
+                                             "task_name":  "WinTurboUiDaemon",
+                                             "task_path":  "\\",
+                                             "state":  "Running"
+                                         }
+                                     ]
+                       }
+}

@@ -3,10 +3,11 @@
     Instantly and idempotently rolls back WinTurbo OS integration from backup-state.json.
 .DESCRIPTION
     - Stops and deletes WinTurboIndex service.
-    - Restores WSearch original start type (default delayed-auto) and starts it.
+    - Restores WSearch and SysMain (if backed up) original start types and running states.
     - Removes IFEO Debugger value on taskmgr.exe (or restores original value if present).
     - Removes BinDir from User PATH cleanly and broadcasts WM_SETTINGCHANGE.
-    - Stops win-ui-daemon.exe, removes scheduled logon task, restores EnableClipboardHistory.
+    - Gracefully stops child daemons (win-ui-daemon, win-scheduler, win-guard, win-mem) then win-bg, unregisters scheduled tasks, and restores EnableClipboardHistory.
+    - Restores $PROFILE.CurrentUserAllHosts, win-power/win-explorer-fix backups, hosts entries, and removes Desktop Revert-BetterW10 folder.
     - Runs full post-rollback verification and exits non-zero if any check fails.
 .EXAMPLE
     powershell -ExecutionPolicy Bypass -File .\scripts\rollback.ps1
@@ -67,6 +68,265 @@ function Send-EnvironmentSettingChange {
     )
 }
 
+function Test-HasProperty {
+    param(
+        [object]$InputObject,
+        [string]$PropertyName
+    )
+    if ($null -eq $InputObject) { return $false }
+    return ($null -ne $InputObject.PSObject.Properties[$PropertyName])
+}
+
+function Stop-WinTurboProcessGracefully {
+    [CmdletBinding(SupportsShouldProcess = $true)]
+    param(
+        [string]$ProcessName,
+        [int]$TimeoutMs = 3000
+    )
+
+    $procs = @(Get-Process -Name $ProcessName -ErrorAction SilentlyContinue)
+    if ($procs.Count -eq 0) { return }
+
+    if ($PSCmdlet.ShouldProcess("$ProcessName.exe", "Gracefully stop running daemon process(es)")) {
+        foreach ($p in $procs) {
+            try {
+                if (-not $p.HasExited) {
+                    if ($p.MainWindowHandle -ne [IntPtr]::Zero) {
+                        [void]$p.CloseMainWindow()
+                    }
+                    else {
+                        & taskkill.exe /PID $p.Id 2>&1 | Out-Null
+                    }
+                }
+            }
+            catch {
+                # Process may have already exited
+            }
+        }
+
+        $deadline = [DateTime]::UtcNow.AddMilliseconds($TimeoutMs)
+        foreach ($p in $procs) {
+            try {
+                if (-not $p.HasExited) {
+                    $remaining = [int][Math]::Max(0, ($deadline - [DateTime]::UtcNow).TotalMilliseconds)
+                    if ($remaining -gt 0) {
+                        [void]$p.WaitForExit($remaining)
+                    }
+                }
+                if (-not $p.HasExited) {
+                    Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+                }
+            }
+            catch {
+                # Process may have already exited
+            }
+        }
+
+        Start-Sleep -Milliseconds 200
+        Write-Host "[DAEMON] Stopped $ProcessName.exe"
+    }
+}
+
+function Restore-WindowsServiceState {
+    [CmdletBinding(SupportsShouldProcess = $true)]
+    param(
+        [string]$Name,
+        [object]$BackupState,
+        [string]$DefaultStartType = "delayed-auto"
+    )
+
+    $targetStart = if ($BackupState -and (Test-HasProperty -InputObject $BackupState -PropertyName "scStartType") -and -not [string]::IsNullOrWhiteSpace([string]$BackupState.scStartType)) {
+        [string]$BackupState.scStartType
+    }
+    else {
+        $DefaultStartType
+    }
+
+    $shouldStart = if ($BackupState -and (Test-HasProperty -InputObject $BackupState -PropertyName "wasRunning")) {
+        ($BackupState.wasRunning -eq $true) -or ($targetStart -ne "disabled")
+    }
+    else {
+        ($targetStart -ne "disabled")
+    }
+
+    $svc = Get-Service -Name $Name -ErrorAction SilentlyContinue
+    if ($null -ne $svc) {
+        if ($PSCmdlet.ShouldProcess($Name, "Restore $Name start=$targetStart")) {
+            $cfgOut = & sc.exe config $Name start= $targetStart 2>&1
+            if ($LASTEXITCODE -ne 0) {
+                throw "Failed to restore $Name start type ($targetStart): $cfgOut"
+            }
+            if ($shouldStart -and $svc.Status -ne [System.ServiceProcess.ServiceControllerStatus]::Running) {
+                Start-Service -Name $Name -ErrorAction Stop
+                $svc.WaitForStatus([System.ServiceProcess.ServiceControllerStatus]::Running, [TimeSpan]::FromSeconds(20))
+            }
+            Write-Host "[SERVICE] $Name restored to start=$targetStart"
+        }
+    }
+
+    return [ordered]@{
+        name        = $Name
+        targetStart = $targetStart
+        shouldStart = $shouldStart
+    }
+}
+
+function Test-ServiceRestoredState {
+    param(
+        [string]$Name,
+        [string]$ExpectedStart,
+        [bool]$ShouldBeRunning,
+        [System.Collections.Generic.List[string]]$Failures
+    )
+
+    $svcAfter = Get-Service -Name $Name -ErrorAction SilentlyContinue
+    if ($null -eq $svcAfter) { return }
+
+    $svcReg = Get-ItemProperty -LiteralPath "HKLM:\SYSTEM\CurrentControlSet\Services\$Name" -ErrorAction SilentlyContinue
+    $actualStart = if ((Test-HasProperty -InputObject $svcReg -PropertyName "Start") -and $null -ne $svcReg.Start) { [int]$svcReg.Start } else { -1 }
+    $actualDelayed = if ((Test-HasProperty -InputObject $svcReg -PropertyName "DelayedAutostart") -and $null -ne $svcReg.DelayedAutostart) { [int]$svcReg.DelayedAutostart } else { 0 }
+    $expectedOk = switch ($ExpectedStart) {
+        "delayed-auto" { ($actualStart -eq 2 -and $actualDelayed -eq 1) }
+        "auto"         { ($actualStart -eq 2 -and $actualDelayed -eq 0) }
+        "demand"       { ($actualStart -eq 3) }
+        "disabled"     { ($actualStart -eq 4) }
+        default        { $true }
+    }
+    if (-not $expectedOk) {
+        $Failures.Add("$Name startup mismatch (Start=$actualStart, Delayed=$actualDelayed, expected=$ExpectedStart)")
+    }
+    elseif ($ShouldBeRunning -and $svcAfter.Status -ne [System.ServiceProcess.ServiceControllerStatus]::Running) {
+        $Failures.Add("$Name is $($svcAfter.Status) instead of Running")
+    }
+    else {
+        Write-Host "[VERIFY PASS] $Name restored ($ExpectedStart, $($svcAfter.Status))"
+    }
+}
+
+function Resolve-DefaultProfilePath {
+    $profVar = Get-Variable -Name "PROFILE" -ErrorAction SilentlyContinue
+    if ($null -ne $profVar -and $null -ne $profVar.Value) {
+        if ((Test-HasProperty -InputObject $profVar.Value -PropertyName "CurrentUserAllHosts") -and -not [string]::IsNullOrWhiteSpace([string]$profVar.Value.CurrentUserAllHosts)) {
+            return [string]$profVar.Value.CurrentUserAllHosts
+        }
+        if ($profVar.Value -is [string] -and -not [string]::IsNullOrWhiteSpace($profVar.Value)) {
+            return (Join-Path (Split-Path -Parent $profVar.Value) "profile.ps1")
+        }
+    }
+    return (Join-Path ([Environment]::GetFolderPath("MyDocuments")) "WindowsPowerShell\profile.ps1")
+}
+
+function Restore-PowerShellProfile {
+    [CmdletBinding(SupportsShouldProcess = $true)]
+    param([object]$Backup)
+
+    $profBackup = if ($Backup -and (Test-HasProperty -InputObject $Backup -PropertyName "psProfile")) { $Backup.psProfile } else { $null }
+    $profilePath = if ($profBackup -and (Test-HasProperty -InputObject $profBackup -PropertyName "path") -and -not [string]::IsNullOrWhiteSpace([string]$profBackup.path)) {
+        [string]$profBackup.path
+    }
+    else {
+        Resolve-DefaultProfilePath
+    }
+
+    if (-not (Test-Path -LiteralPath $profilePath)) { return }
+
+    $currentText = [System.IO.File]::ReadAllText($profilePath, [System.Text.Encoding]::UTF8)
+    $pattern = '(?s)\r?\n*# >>> WinTurbo >>>.*?# <<< WinTurbo <<<\r?\n*'
+    $hasBlock = $currentText -match '# >>> WinTurbo >>>'
+    $createdByDeploy = ($null -ne $profBackup -and (Test-HasProperty -InputObject $profBackup -PropertyName "existed") -and ($profBackup.existed -eq $false))
+
+    if (-not $hasBlock -and -not $createdByDeploy) { return }
+
+    if ($PSCmdlet.ShouldProcess($profilePath, "Remove WinTurbo fenced block from PowerShell profile")) {
+        $cleaned = [System.Text.RegularExpressions.Regex]::Replace($currentText, $pattern, "`r`n")
+        $cleaned = $cleaned.Trim("`r", "`n")
+        if ($createdByDeploy -and [string]::IsNullOrWhiteSpace($cleaned)) {
+            Remove-Item -LiteralPath $profilePath -Force
+            Write-Host "[PROFILE] Deleted deploy-created $profilePath"
+        }
+        else {
+            $finalContent = if ([string]::IsNullOrWhiteSpace($cleaned)) { "" } else { $cleaned + "`r`n" }
+            [System.IO.File]::WriteAllText($profilePath, $finalContent, [System.Text.UTF8Encoding]::new($false))
+            Write-Host "[PROFILE] Removed WinTurbo block from $profilePath"
+        }
+    }
+}
+
+function Remove-HostsFreeboxEntry {
+    [CmdletBinding(SupportsShouldProcess = $true)]
+    param()
+
+    $hostsPath = Join-Path $env:SystemRoot "System32\drivers\etc\hosts"
+    if (-not (Test-Path -LiteralPath $hostsPath)) { return }
+
+    $lines = [System.IO.File]::ReadAllLines($hostsPath, [System.Text.Encoding]::UTF8)
+    $kept = New-Object 'System.Collections.Generic.List[string]'
+    $removed = 0
+    foreach ($line in $lines) {
+        if ($line -match '#\s*win-explorer-fix-freebox') {
+            $removed++
+            continue
+        }
+        $kept.Add($line)
+    }
+
+    if ($removed -gt 0) {
+        if ($PSCmdlet.ShouldProcess($hostsPath, "Strip $removed # win-explorer-fix-freebox line(s) and flush DNS")) {
+            $newText = ($kept.ToArray()) -join "`r`n"
+            if (-not [string]::IsNullOrEmpty($newText)) { $newText += "`r`n" }
+            [System.IO.File]::WriteAllText($hostsPath, $newText, [System.Text.UTF8Encoding]::new($false))
+            & ipconfig.exe /flushdns 2>&1 | Out-Null
+            Write-Host "[HOSTS] Stripped $removed # win-explorer-fix-freebox entry(ies) and flushed DNS"
+        }
+    }
+}
+
+function Remove-DesktopRevertFolder {
+    [CmdletBinding(SupportsShouldProcess = $true)]
+    param([object]$Backup)
+
+    $revertDir = if ($Backup -and (Test-HasProperty -InputObject $Backup -PropertyName "desktopRevertDir") -and -not [string]::IsNullOrWhiteSpace([string]$Backup.desktopRevertDir)) {
+        [string]$Backup.desktopRevertDir
+    }
+    else {
+        $baseDesktop = if (-not [string]::IsNullOrWhiteSpace($env:USERPROFILE)) {
+            Join-Path $env:USERPROFILE "Desktop"
+        }
+        else {
+            [Environment]::GetFolderPath("Desktop")
+        }
+        Join-Path $baseDesktop "Revert-BetterW10"
+    }
+
+    if (-not (Test-Path -LiteralPath $revertDir)) { return }
+
+    $selfRevertEnv = [Environment]::GetEnvironmentVariable("WINTURBO_REVERT_SELF")
+    $runningFromInside = $false
+    if (-not [string]::IsNullOrWhiteSpace($selfRevertEnv)) {
+        $normSelf = Normalize-PathEntry -Entry $selfRevertEnv
+        $normTarget = Normalize-PathEntry -Entry $revertDir
+        if ($normSelf -ieq $normTarget) {
+            $runningFromInside = $true
+        }
+    }
+
+    if ($runningFromInside) {
+        Write-Host "[REVERT] Running from $revertDir; folder self-cleanup deferred to launcher exit"
+        return
+    }
+
+    if ($PSCmdlet.ShouldProcess($revertDir, "Remove Desktop Revert-BetterW10 folder")) {
+        try {
+            Remove-Item -LiteralPath $revertDir -Recurse -Force -ErrorAction Stop
+            Write-Host "[REVERT] Removed Desktop folder $revertDir"
+        }
+        catch {
+            Start-Process -FilePath "cmd.exe" -ArgumentList "/c `"ping 127.0.0.1 -n 3 >nul & rd /s /q `"$revertDir`"`"" -WindowStyle Hidden
+            Write-Host "[REVERT] Scheduled delayed removal of $revertDir"
+        }
+    }
+}
+
 if (-not $WhatIfPreference -and -not (Test-IsAdministrator)) {
     throw "rollback.ps1 must be run from an elevated (Administrator) PowerShell session."
 }
@@ -115,32 +375,17 @@ else {
     Write-Host "[SERVICE] $effectiveSvcName already absent"
 }
 
-# 2. Restore WSearch start type & start it
-$targetWSearchStart = if ($backup -and $backup.wsearch -and $backup.wsearch.scStartType) {
-    [string]$backup.wsearch.scStartType
-}
-else {
-    "delayed-auto"
-}
-$shouldStartWSearch = if ($backup -and $backup.wsearch) {
-    ($backup.wsearch.wasRunning -eq $true) -or ($targetWSearchStart -ne "disabled")
-}
-else {
-    $true
-}
+# 2. Restore WSearch & SysMain (if backed up) start types and running states
+$wsearchBackupObj = if ($backup -and (Test-HasProperty -InputObject $backup -PropertyName "wsearch")) { $backup.wsearch } else { $null }
+$wsearchRestoreInfo = Restore-WindowsServiceState -Name "WSearch" -BackupState $wsearchBackupObj -DefaultStartType "delayed-auto"
+$targetWSearchStart = [string]$wsearchRestoreInfo.targetStart
+$shouldStartWSearch = [bool]$wsearchRestoreInfo.shouldStart
 
-$wsearchSvc = Get-Service -Name "WSearch" -ErrorAction SilentlyContinue
-if ($null -ne $wsearchSvc) {
-    if ($PSCmdlet.ShouldProcess("WSearch", "Restore WSearch start=$targetWSearchStart")) {
-        $cfgOut = & sc.exe config WSearch start= $targetWSearchStart 2>&1
-        if ($LASTEXITCODE -ne 0) {
-            throw "Failed to restore WSearch start type ($targetWSearchStart): $cfgOut"
-        }
-        if ($shouldStartWSearch -and $wsearchSvc.Status -ne [System.ServiceProcess.ServiceControllerStatus]::Running) {
-            Start-Service -Name "WSearch" -ErrorAction Stop
-            $wsearchSvc.WaitForStatus([System.ServiceProcess.ServiceControllerStatus]::Running, [TimeSpan]::FromSeconds(20))
-        }
-        Write-Host "[SERVICE] WSearch restored to start=$targetWSearchStart"
+$sysMainRestoreInfo = $null
+if ($backup -and (Test-HasProperty -InputObject $backup -PropertyName "sysMain") -and $null -ne $backup.sysMain) {
+    $sysMainExisted = if (Test-HasProperty -InputObject $backup.sysMain -PropertyName "existed") { [bool]$backup.sysMain.existed } else { $true }
+    if ($sysMainExisted) {
+        $sysMainRestoreInfo = Restore-WindowsServiceState -Name "SysMain" -BackupState $backup.sysMain -DefaultStartType "auto"
     }
 }
 
@@ -213,21 +458,78 @@ if ($PSCmdlet.ShouldProcess("HKCU:\Environment\Path", "Remove $effectiveBinDir f
     }
 }
 
-# 5. Stop win-ui-daemon.exe, remove scheduled task, restore EnableClipboardHistory
-$daemonProcs = Get-Process -Name "win-ui-daemon" -ErrorAction SilentlyContinue
-if ($daemonProcs) {
-    if ($PSCmdlet.ShouldProcess("win-ui-daemon.exe", "Stop running daemon process(es)")) {
-        $daemonProcs | Stop-Process -Force -ErrorAction SilentlyContinue
-        Start-Sleep -Milliseconds 300
-        Write-Host "[DAEMON] Stopped win-ui-daemon.exe"
+# 5. Gracefully stop child daemons first (allowing RAII Drop guards to restore OS state),
+#    then stop win-bg.exe wrappers, unregister scheduled tasks, and restore Clipboard History.
+Stop-WinTurboProcessGracefully -ProcessName "win-ui-daemon" -TimeoutMs 3000
+
+$optionalCandidates = New-Object 'System.Collections.Generic.List[object]'
+$seenOptionalTasks = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+
+if ($backup -and (Test-HasProperty -InputObject $backup -PropertyName "optionalTasks") -and $null -ne $backup.optionalTasks) {
+    foreach ($t in @($backup.optionalTasks)) {
+        if ($null -eq $t) { continue }
+        $tName = if (Test-HasProperty -InputObject $t -PropertyName "taskName") { [string]$t.taskName } else { "" }
+        $pName = if (Test-HasProperty -InputObject $t -PropertyName "processName") { [string]$t.processName } else { "" }
+        if (-not [string]::IsNullOrWhiteSpace($tName) -and $seenOptionalTasks.Add($tName)) {
+            $optionalCandidates.Add([ordered]@{
+                taskName    = $tName
+                processName = $pName
+                recorded    = $true
+            })
+        }
     }
 }
 
+foreach ($knownOpt in @(
+    [ordered]@{ taskName = "WinTurboScheduler"; processName = "win-scheduler" },
+    [ordered]@{ taskName = "WinTurboGuard";     processName = "win-guard" },
+    [ordered]@{ taskName = "WinTurboMem";       processName = "win-mem" }
+)) {
+    if ($seenOptionalTasks.Add($knownOpt.taskName)) {
+        $optionalCandidates.Add([ordered]@{
+            taskName    = $knownOpt.taskName
+            processName = $knownOpt.processName
+            recorded    = $false
+        })
+    }
+}
+
+$optionalTasksToVerify = New-Object 'System.Collections.Generic.List[object]'
+foreach ($opt in $optionalCandidates) {
+    $optTaskName = [string]$opt.taskName
+    $optProcName = [string]$opt.processName
+    $existingOptTask = Get-ScheduledTask -TaskName $optTaskName -ErrorAction SilentlyContinue
+    $hasRunningProc = (-not [string]::IsNullOrWhiteSpace($optProcName)) -and ($null -ne (Get-Process -Name $optProcName -ErrorAction SilentlyContinue))
+
+    if ($opt.recorded -or ($null -ne $existingOptTask) -or $hasRunningProc) {
+        $optionalTasksToVerify.Add($opt)
+        if (-not [string]::IsNullOrWhiteSpace($optProcName)) {
+            Stop-WinTurboProcessGracefully -ProcessName $optProcName -TimeoutMs 3000
+        }
+    }
+}
+
+# Stop any remaining win-bg.exe launchers after all child daemons have exited cleanly
+Stop-WinTurboProcessGracefully -ProcessName "win-bg" -TimeoutMs 2000
+
 $existingTask = Get-ScheduledTask -TaskName $effectiveTaskName -ErrorAction SilentlyContinue
 if ($null -ne $existingTask) {
-    if ($PSCmdlet.ShouldProcess($effectiveTaskName, "Unregister scheduled task")) {
+    if ($PSCmdlet.ShouldProcess($effectiveTaskName, "Stop and unregister scheduled task")) {
+        Stop-ScheduledTask -TaskName $effectiveTaskName -ErrorAction SilentlyContinue
         Unregister-ScheduledTask -TaskName $effectiveTaskName -Confirm:$false
         Write-Host "[TASK] Unregistered $effectiveTaskName"
+    }
+}
+
+foreach ($opt in $optionalTasksToVerify) {
+    $optTaskName = [string]$opt.taskName
+    $existingOptTask = Get-ScheduledTask -TaskName $optTaskName -ErrorAction SilentlyContinue
+    if ($null -ne $existingOptTask) {
+        if ($PSCmdlet.ShouldProcess($optTaskName, "Stop and unregister optional scheduled task")) {
+            Stop-ScheduledTask -TaskName $optTaskName -ErrorAction SilentlyContinue
+            Unregister-ScheduledTask -TaskName $optTaskName -Confirm:$false
+            Write-Host "[TASK] Unregistered $optTaskName"
+        }
     }
 }
 
@@ -263,6 +565,45 @@ if ($PSCmdlet.ShouldProcess($clipKeyPath, "Restore EnableClipboardHistory")) {
     Write-Host "[CLIPBOARD] EnableClipboardHistory restored"
 }
 
+# 5c. Restore PowerShell profile ($PROFILE.CurrentUserAllHosts)
+Restore-PowerShellProfile -Backup $backup
+
+# 5d. Restore optional win-power / win-explorer-fix backups & clean Freebox hosts entry
+$installRoot = Split-Path -Parent $effectiveBinDir
+$backupsDir = Join-Path $installRoot "backups"
+$powerBackupPath = Join-Path $backupsDir "power-backup.json"
+$winPowerExe = Join-Path $effectiveBinDir "win-power.exe"
+if ((Test-Path -LiteralPath $powerBackupPath) -and (Test-Path -LiteralPath $winPowerExe)) {
+    if ($PSCmdlet.ShouldProcess($powerBackupPath, "Restore power scheme via win-power.exe")) {
+        $powOut = & $winPowerExe restore --backup $powerBackupPath 2>&1
+        if ($LASTEXITCODE -ne 0) {
+            Write-Warning "[POWER] win-power restore returned exit ${LASTEXITCODE}: $powOut"
+        }
+        else {
+            Write-Host "[POWER] Restored power plan from $powerBackupPath"
+        }
+    }
+}
+
+$explorerBackupPath = Join-Path $backupsDir "explorer-backup.json"
+$winExplorerFixExe = Join-Path $effectiveBinDir "win-explorer-fix.exe"
+if ((Test-Path -LiteralPath $explorerBackupPath) -and (Test-Path -LiteralPath $winExplorerFixExe)) {
+    if ($PSCmdlet.ShouldProcess($explorerBackupPath, "Restore Explorer settings via win-explorer-fix.exe")) {
+        $expOut = & $winExplorerFixExe restore --backup $explorerBackupPath --apply 2>&1
+        if ($LASTEXITCODE -ne 0) {
+            Write-Warning "[EXPLORER] win-explorer-fix restore returned exit ${LASTEXITCODE}: $expOut"
+        }
+        else {
+            Write-Host "[EXPLORER] Restored Explorer settings from $explorerBackupPath"
+        }
+    }
+}
+
+Remove-HostsFreeboxEntry
+
+# 5e. Clean up Desktop Revert-BetterW10 folder safely
+Remove-DesktopRevertFolder -Backup $backup
+
 # 6. Verification suite (skip assertions in -WhatIf mode)
 if (-not $WhatIfPreference) {
     $failures = New-Object 'System.Collections.Generic.List[string]'
@@ -275,28 +616,10 @@ if (-not $WhatIfPreference) {
         Write-Host "[VERIFY PASS] Service $effectiveSvcName absent"
     }
 
-    # Check WSearch state
-    $wsearchAfter = Get-Service -Name "WSearch" -ErrorAction SilentlyContinue
-    if ($null -ne $wsearchAfter) {
-        $wsearchReg = Get-ItemProperty -LiteralPath "HKLM:\SYSTEM\CurrentControlSet\Services\WSearch" -ErrorAction SilentlyContinue
-        $actualStart = if ($null -ne $wsearchReg.Start) { [int]$wsearchReg.Start } else { -1 }
-        $actualDelayed = if ($null -ne $wsearchReg.DelayedAutostart) { [int]$wsearchReg.DelayedAutostart } else { 0 }
-        $expectedOk = switch ($targetWSearchStart) {
-            "delayed-auto" { ($actualStart -eq 2 -and $actualDelayed -eq 1) }
-            "auto"         { ($actualStart -eq 2 -and $actualDelayed -eq 0) }
-            "demand"       { ($actualStart -eq 3) }
-            "disabled"     { ($actualStart -eq 4) }
-            default        { $true }
-        }
-        if (-not $expectedOk) {
-            $failures.Add("WSearch startup mismatch (Start=$actualStart, Delayed=$actualDelayed, expected=$targetWSearchStart)")
-        }
-        elseif ($shouldStartWSearch -and $wsearchAfter.Status -ne [System.ServiceProcess.ServiceControllerStatus]::Running) {
-            $failures.Add("WSearch is $($wsearchAfter.Status) instead of Running")
-        }
-        else {
-            Write-Host "[VERIFY PASS] WSearch restored ($targetWSearchStart, $($wsearchAfter.Status))"
-        }
+    # Check WSearch & SysMain states
+    Test-ServiceRestoredState -Name "WSearch" -ExpectedStart $targetWSearchStart -ShouldBeRunning $shouldStartWSearch -Failures $failures
+    if ($null -ne $sysMainRestoreInfo) {
+        Test-ServiceRestoredState -Name "SysMain" -ExpectedStart ([string]$sysMainRestoreInfo.targetStart) -ShouldBeRunning ([bool]$sysMainRestoreInfo.shouldStart) -Failures $failures
     }
 
     # Check IFEO absent (unless originally present)
@@ -356,6 +679,28 @@ if (-not $WhatIfPreference) {
     }
     else {
         Write-Host "[VERIFY PASS] Task $effectiveTaskName absent and daemon stopped"
+    }
+
+    # Check Optional Scheduled Tasks & Daemons stopped
+    foreach ($optCheck in $optionalTasksToVerify) {
+        $checkTaskName = [string]$optCheck.taskName
+        $checkProcName = [string]$optCheck.processName
+        if ($null -ne (Get-ScheduledTask -TaskName $checkTaskName -ErrorAction SilentlyContinue)) {
+            $failures.Add("Optional scheduled task $checkTaskName still exists")
+        }
+        elseif (-not [string]::IsNullOrWhiteSpace($checkProcName) -and (Get-Process -Name $checkProcName -ErrorAction SilentlyContinue)) {
+            $failures.Add("$checkProcName.exe is still running")
+        }
+        else {
+            Write-Host "[VERIFY PASS] Optional task $checkTaskName absent and daemon stopped"
+        }
+    }
+
+    if (Get-Process -Name "win-bg" -ErrorAction SilentlyContinue) {
+        $failures.Add("win-bg.exe launcher process is still running")
+    }
+    else {
+        Write-Host "[VERIFY PASS] win-bg.exe launchers stopped"
     }
 
     if ($failures.Count -gt 0) {

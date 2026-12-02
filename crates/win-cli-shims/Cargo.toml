@@ -9,6 +9,10 @@ license.workspace = true
 name = "wt"
 path = "src/main.rs"
 
+[[bin]]
+name = "win-bg"
+path = "src/bin/win_bg.rs"
+
 [lints]
 workspace = true
 
@@ -27,4 +31,4 @@ win-cleaner = { path = "../win-cleaner" }
 win-compress = { path = "../win-compress" }
 win-safe = { workspace = true }
 win-telemetry = { path = "../win-telemetry" }
-windows = { workspace = true }
+windows = { workspace = true, features = ["Win32_System_JobObjects"] }
