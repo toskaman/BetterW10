@@ -74,6 +74,9 @@ use windows::Win32::UI::Shell::{
 pub const DEFAULT_THROTTLED_EXES: &[&str] = &[
     "CompatTelRunner.exe",
     "TiWorker.exe",
+    "TrustedInstaller.exe",
+    "MoUsoCoreWorker.exe",
+    "UsoClient.exe",
     "SearchProtocolHost.exe",
     "SearchFilterHost.exe",
     "WmiPrvSE.exe",
@@ -843,7 +846,7 @@ impl GuardController {
             {
                 continue;
             }
-            if let TameOutcome::Tamed(record) = self.tame_pid(proc_entry.pid, false)? {
+            if let Ok(TameOutcome::Tamed(record)) = self.tame_pid(proc_entry.pid, false) {
                 tamed.push(record);
             }
         }
@@ -1402,6 +1405,7 @@ pub fn run_daemon(config: &DaemonConfig) -> GuardResult<DaemonSummary> {
     }
 
     let mut last_activity_check = Instant::now();
+    let mut last_rescan = Instant::now();
     let mut last_prune = Instant::now();
 
     while !stop_requested() {
@@ -1443,6 +1447,15 @@ pub fn run_daemon(config: &DaemonConfig) -> GuardResult<DaemonSummary> {
                     if restored > 0 {
                         idle_restores += 1;
                     }
+                }
+            }
+        }
+
+        if last_rescan.elapsed() >= Duration::from_secs(5) {
+            last_rescan = Instant::now();
+            if taming_active {
+                if let Ok(records) = controller.tame_matching_processes() {
+                    total_tamed_events += records.len() as u64;
                 }
             }
         }

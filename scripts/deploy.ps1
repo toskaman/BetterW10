@@ -23,6 +23,7 @@ param(
     [switch]$EnableScheduler,
     [switch]$EnableGuard,
     [switch]$EnableMem,
+    [switch]$ReplaceTaskMgr,
     [switch]$SkipSysMain,
     [switch]$SkipProfile,
     [switch]$SkipDesktopRevert,
@@ -491,7 +492,7 @@ if ($EnableMem) {
         taskName    = "WinTurboMem"
         processName = "win-mem"
         exeName     = "win-mem.exe"
-        arguments   = "watch --threshold-pct 78 --cooldown-secs 60"
+        arguments   = "watch --threshold-pct 85 --threshold-mb 512 --min-hard-faults 200 --cooldown-secs 120"
         description = "WinTurbo Standby List & Focus Working-Set Watch Daemon"
     })
 }
@@ -676,16 +677,21 @@ if (-not $SkipServiceStart) {
     }
 }
 
-# 3. Official IFEO Debugger key on taskmgr.exe (Sysinternals Process Explorer pattern)
+# 3. Official IFEO Debugger key on taskmgr.exe (opt-in via -ReplaceTaskMgr)
 # NEVER modifies C:\Windows\System32\taskmgr.exe or Winlogon\Shell.
 $ifeoKeyPath = "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\taskmgr.exe"
 $ifeoDebuggerValue = "`"$winTelemetryExe`""
-if ($PSCmdlet.ShouldProcess($ifeoKeyPath, "Set IFEO Debugger -> $ifeoDebuggerValue")) {
-    if (-not (Test-Path -LiteralPath $ifeoKeyPath)) {
-        New-Item -Path $ifeoKeyPath -Force | Out-Null
+if ($ReplaceTaskMgr) {
+    if ($PSCmdlet.ShouldProcess($ifeoKeyPath, "Set IFEO Debugger -> $ifeoDebuggerValue")) {
+        if (-not (Test-Path -LiteralPath $ifeoKeyPath)) {
+            New-Item -Path $ifeoKeyPath -Force | Out-Null
+        }
+        Set-ItemProperty -LiteralPath $ifeoKeyPath -Name "Debugger" -Value $ifeoDebuggerValue -Type String
+        Write-Host "[IFEO] taskmgr.exe Debugger -> $ifeoDebuggerValue"
     }
-    Set-ItemProperty -LiteralPath $ifeoKeyPath -Name "Debugger" -Value $ifeoDebuggerValue -Type String
-    Write-Host "[IFEO] taskmgr.exe Debugger -> $ifeoDebuggerValue"
+}
+else {
+    Write-Host "[IFEO] Keeping native Windows taskmgr.exe (pass -ReplaceTaskMgr to bind win-telemetry.exe)"
 }
 
 # 4. Prepend BinDir to User PATH cleanly without duplicates

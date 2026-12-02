@@ -130,8 +130,20 @@ fn main() {
 
     let _ = install_ctrl_handler();
 
-    let res = if ifeo_bare_taskmgr && is_interactive_console() {
-        run_tui(TuiConfig::default())
+    let res = if ifeo_bare_taskmgr {
+        if is_interactive_console() {
+            run_tui(TuiConfig::default())
+        } else {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+            let exe = std::env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from("win-telemetry.exe"));
+            std::process::Command::new(exe)
+                .arg("top")
+                .creation_flags(CREATE_NEW_CONSOLE)
+                .spawn()
+                .map(|_| ())
+                .map_err(Into::into)
+        }
     } else {
         match cli.command {
             None => {

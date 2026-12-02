@@ -898,9 +898,11 @@ pub fn percentile(sorted: &[f64], p: f64) -> f64 {
 }
 
 pub fn is_ifeo_bare_taskmgr(raw_args: &[String]) -> bool {
-    if raw_args.len() == 2 {
+    if raw_args.len() >= 2 {
         let lower = raw_args[1].to_ascii_lowercase();
-        return lower.ends_with("taskmgr.exe") || lower.ends_with("taskmgr");
+        if lower.ends_with("taskmgr.exe") || lower.ends_with("taskmgr") {
+            return raw_args[2..].iter().all(|a| a.starts_with('/'));
+        }
     }
     false
 }
@@ -911,10 +913,15 @@ pub fn sanitize_ifeo_args(raw_args: Vec<String>) -> Vec<String> {
         if lower.ends_with("taskmgr.exe") || lower.ends_with("taskmgr") {
             let mut out = Vec::with_capacity(raw_args.len() + 1);
             out.push(raw_args[0].clone());
-            if raw_args.len() == 2 {
+            let rest: Vec<String> = raw_args[2..]
+                .iter()
+                .filter(|a| !a.starts_with('/'))
+                .cloned()
+                .collect();
+            if rest.is_empty() {
                 out.push("watch".to_string());
             } else {
-                out.extend_from_slice(&raw_args[2..]);
+                out.extend(rest);
             }
             return out;
         }
