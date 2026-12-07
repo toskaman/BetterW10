@@ -311,11 +311,26 @@ fn main() -> ExitCode {
                     }
                 }
             }
+            if let Some(trimmer) = idle_trimmer.as_mut() {
+                trimmer.seed_cpu_baseline();
+            }
+            let idle_trim_interval = Duration::from_secs(30);
+            let mut last_idle_trim = Some(Instant::now());
+            let mut prev_trim_fault_gated = false;
             let mut ticks = 0u64;
             loop {
                 match ctrl.poll_and_purge_if_needed(false) {
                     Ok(out) => {
-                        let trim_out = idle_trimmer.as_mut().and_then(|t| t.trim_if_safe().ok());
+                        let trim_out = idle_trimmer.as_mut().and_then(|t| {
+                            if last_idle_trim
+                                .is_none_or(|prev| prev.elapsed() >= idle_trim_interval)
+                            {
+                                last_idle_trim = Some(Instant::now());
+                                t.trim_if_safe().ok()
+                            } else {
+                                None
+                            }
+                        });
                         if json {
                             if let Some(trim) = trim_out {
                                 let payload = serde_json::json!({
@@ -338,7 +353,10 @@ fn main() -> ExitCode {
                                 );
                             }
                             if let Some(trim) = trim_out {
-                                if trim.trimmed_count > 0 || trim.hard_fault_gated {
+                                let fault_gate_entered =
+                                    trim.hard_fault_gated && !prev_trim_fault_gated;
+                                prev_trim_fault_gated = trim.hard_fault_gated;
+                                if trim.trimmed_count > 0 || fault_gate_entered {
                                     println!(
                                         "[tick {ticks}] idle_trim dry_run={} fault_gated={} trimmed={} reclaimed={:.1}MB",
                                         trim.dry_run,
@@ -375,11 +393,13 @@ fn main() -> ExitCode {
                 min_ws_bytes: min_ws_mb.saturating_mul(1024 * 1024),
                 max_hard_fault_delta: max_hard_faults,
                 dry_run,
-            });
+            })
+            .with_max_idle_cpu_delta(Duration::from_millis(15));
+            trimmer.seed_cpu_baseline();
             if let Ok(base) = query_system_performance() {
                 trimmer.seed_performance_baseline(base);
-                std::thread::sleep(Duration::from_millis(250));
             }
+            std::thread::sleep(Duration::from_millis(1000));
             match trimmer.trim_if_safe() {
                 Ok(report) => {
                     if json {

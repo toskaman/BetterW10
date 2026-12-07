@@ -1,5 +1,6 @@
 #![cfg(windows)]
 
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
 use std::path::Path;
@@ -11,8 +12,8 @@ use thiserror::Error;
 use win_safe::{is_process_protected_ppl, to_wide_null, OwnedHandle, WinError};
 use windows::core::{PCSTR, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
-    GetLastError, BOOL, ERROR_FILE_NOT_FOUND, ERROR_PRIVILEGE_NOT_HELD, ERROR_SUCCESS, HANDLE,
-    LUID,
+    GetLastError, BOOL, ERROR_FILE_NOT_FOUND, ERROR_PRIVILEGE_NOT_HELD, ERROR_SUCCESS, FILETIME,
+    HANDLE, LUID,
 };
 use windows::Win32::Security::{
     AdjustTokenPrivileges, LookupPrivilegeValueW, LUID_AND_ATTRIBUTES, SE_PRIVILEGE_ENABLED,
@@ -36,7 +37,7 @@ use windows::Win32::System::SystemInformation::{
     GetSystemInfo, GlobalMemoryStatusEx, MEMORYSTATUSEX, SYSTEM_INFO,
 };
 use windows::Win32::System::Threading::{
-    GetCurrentProcess, OpenProcess, OpenProcessToken, QueryFullProcessImageNameW,
+    GetCurrentProcess, GetProcessTimes, OpenProcess, OpenProcessToken, QueryFullProcessImageNameW,
     PROCESS_NAME_WIN32, PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
     PROCESS_SET_QUOTA,
 };
@@ -823,6 +824,7 @@ impl Drop for WorkingSetGuard {
 pub const IDLE_TRIM_BLOCKLIST: &[&str] = &[
     "msmpeng.exe",
     "dwm.exe",
+    "explorer.exe",
     "csrss.exe",
     "lsass.exe",
     "wininit.exe",
@@ -831,6 +833,9 @@ pub const IDLE_TRIM_BLOCKLIST: &[&str] = &[
     "winturboindex",
     "winturboindex.exe",
     "ntfs-index.exe",
+    "win-ui-daemon.exe",
+    "win-guard.exe",
+    "win-scheduler.exe",
 ];
 
 /// Returns `true` when `pid` or `exe_name` must be skipped by `IdleTrimmer`.
@@ -950,11 +955,87 @@ fn query_process_basename(handle: HANDLE) -> Option<String> {
     }
 }
 
-/// Hard-fault-gated background working-set trimmer using `K32EmptyWorkingSet`.
+/// Default physical RAM load percentage threshold (`>= 70%`) that enables `IdleTrimmer`.
+pub const DEFAULT_IDLE_TRIM_MEMORY_LOAD_PCT: u32 = 70;
+/// Default available physical RAM threshold (`< 4 GiB`) that enables `IdleTrimmer`.
+pub const DEFAULT_IDLE_TRIM_AVAIL_PHYS_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+/// Default per-PID cooldown duration before re-trimming the same PID (`600s`).
+pub const DEFAULT_IDLE_TRIM_PID_COOLDOWN: Duration = Duration::from_secs(600);
+/// Default maximum number of PIDs trimmed per `IdleTrimmer::trim_if_safe` invocation.
+pub const DEFAULT_IDLE_TRIM_MAX_PIDS_PER_CALL: usize = 3;
+/// Default maximum CPU time delta between two snapshots for a PID to be considered idle (`100ms`).
+pub const DEFAULT_IDLE_TRIM_MAX_CPU_DELTA: Duration = Duration::from_millis(100);
+/// Default minimum age of a prior CPU sample before a PID can be evaluated as idle (`1s`).
+pub const DEFAULT_IDLE_TRIM_MIN_CPU_SAMPLE_AGE: Duration = Duration::from_secs(1);
+/// Maximum age of a prior CPU sample before requiring a fresh baseline snapshot.
+const MAX_IDLE_CPU_SAMPLE_AGE: Duration = Duration::from_secs(300);
+
+#[derive(Debug, Clone, Copy)]
+struct ProcessCpuSample {
+    creation_100ns: u64,
+    cpu_100ns: u64,
+    sampled_at: Instant,
+}
+
+#[inline]
+fn filetime_to_u64(ft: FILETIME) -> u64 {
+    (u64::from(ft.dwHighDateTime) << 32) | u64::from(ft.dwLowDateTime)
+}
+
+#[inline]
+fn duration_to_100ns(d: Duration) -> u64 {
+    (d.as_nanos() / 100).min(u64::MAX as u128) as u64
+}
+
+fn query_process_cpu_sample(handle: HANDLE) -> Option<(u64, u64)> {
+    let mut creation = FILETIME::default();
+    let mut exit = FILETIME::default();
+    let mut kernel = FILETIME::default();
+    let mut user = FILETIME::default();
+    // SAFETY: `handle` holds `PROCESS_QUERY_LIMITED_INFORMATION` and all out-pointers are valid.
+    unsafe { GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user) }.ok()?;
+    let creation_100ns = filetime_to_u64(creation);
+    let cpu_100ns = filetime_to_u64(kernel).saturating_add(filetime_to_u64(user));
+    Some((creation_100ns, cpu_100ns))
+}
+
+fn is_cpu_sample_idle(
+    prev: Option<ProcessCpuSample>,
+    creation_100ns: u64,
+    cpu_100ns: u64,
+    now: Instant,
+    max_delta_100ns: u64,
+    min_sample_age: Duration,
+    max_sample_age: Duration,
+) -> bool {
+    let Some(prev) = prev else {
+        return false;
+    };
+    if prev.creation_100ns != creation_100ns {
+        return false;
+    }
+    let sample_age = now.saturating_duration_since(prev.sampled_at);
+    if sample_age < min_sample_age || sample_age > max_sample_age {
+        return false;
+    }
+    cpu_100ns.saturating_sub(prev.cpu_100ns) <= max_delta_100ns
+}
+
+/// Pressure-gated, hard-fault-gated, idle-CPU-verified background working-set trimmer using `K32EmptyWorkingSet`.
 #[derive(Debug)]
 pub struct IdleTrimmer {
     policy: IdleTrimPolicy,
     last_perf: Option<SystemPerformanceSnapshot>,
+    pressure_gate_enabled: bool,
+    trigger_memory_load_pct: u32,
+    trigger_avail_phys_bytes: u64,
+    pid_cooldown: Duration,
+    max_pids_per_call: usize,
+    max_idle_cpu_delta_100ns: u64,
+    min_cpu_sample_age: Duration,
+    require_idle_cpu: bool,
+    last_cpu_samples: HashMap<u32, ProcessCpuSample>,
+    last_trimmed_at: HashMap<u32, (u64, Instant)>,
 }
 
 impl IdleTrimmer {
@@ -962,11 +1043,111 @@ impl IdleTrimmer {
         Self {
             policy,
             last_perf: None,
+            pressure_gate_enabled: true,
+            trigger_memory_load_pct: DEFAULT_IDLE_TRIM_MEMORY_LOAD_PCT,
+            trigger_avail_phys_bytes: DEFAULT_IDLE_TRIM_AVAIL_PHYS_BYTES,
+            pid_cooldown: DEFAULT_IDLE_TRIM_PID_COOLDOWN,
+            max_pids_per_call: DEFAULT_IDLE_TRIM_MAX_PIDS_PER_CALL,
+            max_idle_cpu_delta_100ns: duration_to_100ns(DEFAULT_IDLE_TRIM_MAX_CPU_DELTA),
+            min_cpu_sample_age: DEFAULT_IDLE_TRIM_MIN_CPU_SAMPLE_AGE,
+            require_idle_cpu: true,
+            last_cpu_samples: HashMap::new(),
+            last_trimmed_at: HashMap::new(),
         }
+    }
+
+    /// Enables or disables memory-pressure gating (`GlobalMemoryStatusEx`).
+    pub fn with_pressure_gate(mut self, enabled: bool) -> Self {
+        self.pressure_gate_enabled = enabled;
+        self
+    }
+
+    /// Configures memory-pressure thresholds (`memory_load_pct >= load_pct || avail_phys < avail_phys_bytes`).
+    pub fn with_pressure_thresholds(
+        mut self,
+        memory_load_pct: u32,
+        avail_phys_bytes: u64,
+    ) -> Self {
+        self.pressure_gate_enabled = true;
+        self.trigger_memory_load_pct = memory_load_pct;
+        self.trigger_avail_phys_bytes = avail_phys_bytes;
+        self
+    }
+
+    /// Configures the per-PID cooldown duration before re-trimming the same PID.
+    pub fn with_pid_cooldown(mut self, cooldown: Duration) -> Self {
+        self.pid_cooldown = cooldown;
+        self
+    }
+
+    /// Configures the maximum number of PIDs trimmed per `trim_if_safe` invocation.
+    pub fn with_max_pids_per_call(mut self, max_pids: usize) -> Self {
+        self.max_pids_per_call = max_pids;
+        self
+    }
+
+    /// Configures the maximum CPU delta between snapshots for a PID to be considered idle.
+    pub fn with_max_idle_cpu_delta(mut self, max_delta: Duration) -> Self {
+        self.max_idle_cpu_delta_100ns = duration_to_100ns(max_delta);
+        self
+    }
+
+    /// Configures the minimum elapsed age between CPU snapshots before evaluating a PID as idle.
+    pub fn with_min_cpu_sample_age(mut self, min_age: Duration) -> Self {
+        self.min_cpu_sample_age = min_age;
+        self
+    }
+
+    /// Enables or disables the two-snapshot CPU inactivity requirement.
+    pub fn with_require_idle_cpu(mut self, require: bool) -> Self {
+        self.require_idle_cpu = require;
+        self
     }
 
     pub fn seed_performance_baseline(&mut self, baseline: SystemPerformanceSnapshot) {
         self.last_perf = Some(baseline);
+    }
+
+    /// Captures an initial `GetProcessTimes` snapshot for running PIDs so the next
+    /// `trim_if_safe()` call can immediately evaluate CPU inactivity deltas.
+    pub fn seed_cpu_baseline(&mut self) {
+        let Ok(pids) = enumerate_pids() else {
+            return;
+        };
+        let self_pid = std::process::id();
+        let now = Instant::now();
+        for &pid in &pids {
+            if pid <= 4 || pid == self_pid {
+                continue;
+            }
+            // SAFETY: Limited read-only open for `GetProcessTimes`.
+            let Ok(raw_q) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) })
+            else {
+                continue;
+            };
+            // SAFETY: `raw_q` was returned by `OpenProcess`.
+            let Ok(qh) = (unsafe { OwnedHandle::from_raw(raw_q, "OpenProcess(idle_cpu_seed)") })
+            else {
+                continue;
+            };
+            if let Some((creation_100ns, cpu_100ns)) = query_process_cpu_sample(qh.raw()) {
+                self.last_cpu_samples.insert(
+                    pid,
+                    ProcessCpuSample {
+                        creation_100ns,
+                        cpu_100ns,
+                        sampled_at: now,
+                    },
+                );
+            }
+        }
+    }
+
+    /// Returns `true` when physical memory is under pressure according to configured thresholds.
+    #[inline]
+    pub fn is_under_memory_pressure(&self, snap: &MemoryPressureSnapshot) -> bool {
+        snap.memory_load_pct >= self.trigger_memory_load_pct
+            || snap.avail_phys_bytes < self.trigger_avail_phys_bytes
     }
 
     /// Returns `true` when paging activity is already high and trimming should be skipped.
@@ -975,7 +1156,8 @@ impl IdleTrimmer {
         delta.is_some_and(|d| d.page_read_delta > self.policy.max_hard_fault_delta)
     }
 
-    /// Evaluates system hard-fault delta and trims eligible background non-PPL working sets.
+    /// Evaluates memory pressure, system hard-fault delta, per-PID CPU inactivity,
+    /// per-PID cooldown, and per-call budget before trimming eligible background non-PPL working sets.
     pub fn trim_if_safe(&mut self) -> MemResult<IdleTrimReport> {
         let curr_perf = query_system_performance()?;
         let hard_fault_delta = self
@@ -984,6 +1166,25 @@ impl IdleTrimmer {
         self.last_perf = Some(curr_perf);
 
         let foreground_pid = foreground_process_id();
+        if self.pressure_gate_enabled {
+            let pressure = query_memory_pressure()?;
+            if !self.is_under_memory_pressure(&pressure) {
+                return Ok(IdleTrimReport {
+                    dry_run: self.policy.dry_run,
+                    hard_fault_gated: false,
+                    hard_fault_delta,
+                    foreground_pid,
+                    scanned_pids: 0,
+                    trimmed_count: 0,
+                    skipped_protected: 0,
+                    skipped_below_threshold: 0,
+                    failed_count: 0,
+                    bytes_reclaimed: 0,
+                    candidates: Vec::new(),
+                });
+            }
+        }
+
         if self.is_high_hard_fault_activity(hard_fault_delta) {
             return Ok(IdleTrimReport {
                 dry_run: self.policy.dry_run,
@@ -1002,12 +1203,14 @@ impl IdleTrimmer {
 
         let pids = enumerate_pids()?;
         let self_pid = std::process::id();
+        let now = Instant::now();
         let mut trimmed_count = 0usize;
         let mut skipped_protected = 0usize;
         let mut skipped_below_threshold = 0usize;
         let mut failed_count = 0usize;
         let mut bytes_reclaimed = 0u64;
         let mut candidates = Vec::new();
+        let mut eligible: Vec<(u32, String, u64, u64)> = Vec::new();
 
         for &pid in &pids {
             if pid <= 4 || pid == self_pid || foreground_pid == Some(pid) {
@@ -1015,7 +1218,7 @@ impl IdleTrimmer {
                 continue;
             }
 
-            // SAFETY: Limited query open for PPL + image name inspection.
+            // SAFETY: Limited query open for PPL + image name + memory + CPU time inspection.
             let Ok(raw_q) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) })
             else {
                 skipped_protected += 1;
@@ -1056,8 +1259,64 @@ impl IdleTrimmer {
                 skipped_below_threshold += 1;
                 continue;
             }
+
+            let Some((creation_100ns, cpu_100ns)) = query_process_cpu_sample(qh.raw()) else {
+                skipped_protected += 1;
+                continue;
+            };
             drop(qh);
 
+            let prev_sample = self.last_cpu_samples.get(&pid).copied();
+            let should_refresh_sample = prev_sample.is_none_or(|prev| {
+                prev.creation_100ns != creation_100ns
+                    || now.saturating_duration_since(prev.sampled_at) >= self.min_cpu_sample_age
+            });
+            if should_refresh_sample {
+                self.last_cpu_samples.insert(
+                    pid,
+                    ProcessCpuSample {
+                        creation_100ns,
+                        cpu_100ns,
+                        sampled_at: now,
+                    },
+                );
+            }
+
+            if let Some(&(prev_creation, last_ts)) = self.last_trimmed_at.get(&pid) {
+                if prev_creation == creation_100ns
+                    && now.saturating_duration_since(last_ts) < self.pid_cooldown
+                {
+                    continue;
+                }
+            }
+
+            if self.require_idle_cpu
+                && !is_cpu_sample_idle(
+                    prev_sample,
+                    creation_100ns,
+                    cpu_100ns,
+                    now,
+                    self.max_idle_cpu_delta_100ns,
+                    self.min_cpu_sample_age,
+                    MAX_IDLE_CPU_SAMPLE_AGE,
+                )
+            {
+                continue;
+            }
+
+            eligible.push((pid, name, ws_before, creation_100ns));
+        }
+
+        let alive_pids: HashSet<u32> = pids.iter().copied().collect();
+        self.last_cpu_samples.retain(|pid, _| alive_pids.contains(pid));
+        self.last_trimmed_at.retain(|pid, &mut (_, ts)| {
+            alive_pids.contains(pid) && now.saturating_duration_since(ts) < self.pid_cooldown
+        });
+
+        eligible.sort_unstable_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+        eligible.truncate(self.max_pids_per_call);
+
+        for (pid, name, ws_before, creation_100ns) in eligible {
             if self.policy.dry_run {
                 candidates.push(IdleTrimCandidate {
                     pid,
@@ -1070,7 +1329,7 @@ impl IdleTrimmer {
                 continue;
             }
 
-            // SAFETY: Non-PPL, non-blocklisted background process; requires `PROCESS_SET_QUOTA` + limited query.
+            // SAFETY: Non-PPL, non-blocklisted idle background process; requires `PROCESS_SET_QUOTA` + limited query.
             let raw_trim = unsafe {
                 OpenProcess(
                     PROCESS_SET_QUOTA | PROCESS_QUERY_LIMITED_INFORMATION,
@@ -1097,6 +1356,44 @@ impl IdleTrimmer {
                 continue;
             };
 
+            // Re-verify process creation time (anti-PID-reuse TOCTOU) and foreground state right before trimming.
+            let Some((rechecked_creation_100ns, _)) = query_process_cpu_sample(th.raw()) else {
+                skipped_protected += 1;
+                candidates.push(IdleTrimCandidate {
+                    pid,
+                    name,
+                    ws_before_bytes: ws_before,
+                    ws_after_bytes: ws_before,
+                    trimmed: false,
+                    detail: Some("pid_identity_check_failed".to_string()),
+                });
+                continue;
+            };
+            if rechecked_creation_100ns != creation_100ns {
+                skipped_protected += 1;
+                candidates.push(IdleTrimCandidate {
+                    pid,
+                    name,
+                    ws_before_bytes: ws_before,
+                    ws_after_bytes: ws_before,
+                    trimmed: false,
+                    detail: Some("pid_reused".to_string()),
+                });
+                continue;
+            }
+            if foreground_process_id() == Some(pid) {
+                skipped_protected += 1;
+                candidates.push(IdleTrimCandidate {
+                    pid,
+                    name,
+                    ws_before_bytes: ws_before,
+                    ws_after_bytes: ws_before,
+                    trimmed: false,
+                    detail: Some("became_foreground".to_string()),
+                });
+                continue;
+            }
+
             // SAFETY: `th` holds `PROCESS_SET_QUOTA | PROCESS_QUERY_LIMITED_INFORMATION`.
             if unsafe { K32EmptyWorkingSet(th.raw()) }.as_bool() {
                 // SAFETY: `PROCESS_MEMORY_COUNTERS` is plain C data.
@@ -1111,6 +1408,7 @@ impl IdleTrimmer {
                     } else {
                         ws_before
                     };
+                self.last_trimmed_at.insert(pid, (creation_100ns, now));
                 trimmed_count += 1;
                 bytes_reclaimed =
                     bytes_reclaimed.saturating_add(ws_before.saturating_sub(ws_after));
@@ -1838,6 +2136,7 @@ mod tests {
         for critical in [
             "MsMpEng.exe",
             "dwm.exe",
+            "explorer.exe",
             "CSRSS.EXE",
             "lsass.exe",
             "wininit.exe",
@@ -1846,6 +2145,9 @@ mod tests {
             "WinTurboIndex",
             "WinTurboIndex.exe",
             "ntfs-index.exe",
+            "win-ui-daemon.exe",
+            "win-guard.exe",
+            "win-scheduler.exe",
         ] {
             assert!(
                 is_idle_trim_skipped(1234, self_pid, fg_pid, critical),
@@ -1880,11 +2182,172 @@ mod tests {
             min_ws_bytes: 32 * 1024 * 1024,
             max_hard_fault_delta: u32::MAX,
             dry_run: true,
-        });
+        })
+        .with_pressure_gate(false);
         let report = trimmer.trim_if_safe().expect("dry-run idle trim");
         assert!(report.dry_run);
         assert_eq!(report.trimmed_count, 0);
         assert!(report.scanned_pids > 0);
+    }
+
+    #[test]
+    fn idle_trimmer_pressure_gate_and_cpu_idle_rules() {
+        let mut trimmer = IdleTrimmer::new(IdleTrimPolicy {
+            min_ws_bytes: 32 * 1024 * 1024,
+            max_hard_fault_delta: u32::MAX,
+            dry_run: true,
+        });
+
+        let mut snap = query_memory_pressure().expect("query_memory_pressure");
+        snap.memory_load_pct = 69;
+        snap.avail_phys_bytes = 8 * 1024 * 1024 * 1024;
+        assert!(!trimmer.is_under_memory_pressure(&snap));
+
+        snap.memory_load_pct = 70;
+        assert!(trimmer.is_under_memory_pressure(&snap));
+
+        snap.memory_load_pct = 40;
+        snap.avail_phys_bytes = 4 * 1024 * 1024 * 1024;
+        assert!(!trimmer.is_under_memory_pressure(&snap));
+
+        snap.avail_phys_bytes = 4 * 1024 * 1024 * 1024 - 1;
+        assert!(trimmer.is_under_memory_pressure(&snap));
+
+        // Impossible thresholds must short-circuit without scanning PIDs or reporting fault_gated.
+        trimmer = trimmer.with_pressure_thresholds(101, 0);
+        let gated_report = trimmer.trim_if_safe().expect("pressure-gated trim");
+        assert_eq!(gated_report.scanned_pids, 0);
+        assert_eq!(gated_report.trimmed_count, 0);
+        assert!(!gated_report.hard_fault_gated);
+
+        // Two-snapshot CPU inactivity helper checks.
+        let sampled_at = Instant::now();
+        let too_soon = sampled_at + Duration::from_millis(500);
+        let mature_now = sampled_at + DEFAULT_IDLE_TRIM_MIN_CPU_SAMPLE_AGE;
+        let stale_now = sampled_at + MAX_IDLE_CPU_SAMPLE_AGE + Duration::from_secs(1);
+        let max_delta_100ns = duration_to_100ns(Duration::from_millis(100));
+        assert!(!is_cpu_sample_idle(
+            None,
+            42,
+            1_000,
+            mature_now,
+            max_delta_100ns,
+            DEFAULT_IDLE_TRIM_MIN_CPU_SAMPLE_AGE,
+            MAX_IDLE_CPU_SAMPLE_AGE
+        ));
+        let prev = ProcessCpuSample {
+            creation_100ns: 42,
+            cpu_100ns: 1_000_000,
+            sampled_at,
+        };
+        assert!(!is_cpu_sample_idle(
+            Some(prev),
+            42,
+            1_000_000,
+            too_soon,
+            max_delta_100ns,
+            DEFAULT_IDLE_TRIM_MIN_CPU_SAMPLE_AGE,
+            MAX_IDLE_CPU_SAMPLE_AGE
+        ));
+        assert!(!is_cpu_sample_idle(
+            Some(prev),
+            42,
+            1_000_000,
+            stale_now,
+            max_delta_100ns,
+            DEFAULT_IDLE_TRIM_MIN_CPU_SAMPLE_AGE,
+            MAX_IDLE_CPU_SAMPLE_AGE
+        ));
+        assert!(is_cpu_sample_idle(
+            Some(prev),
+            42,
+            1_500_000,
+            mature_now,
+            max_delta_100ns,
+            DEFAULT_IDLE_TRIM_MIN_CPU_SAMPLE_AGE,
+            MAX_IDLE_CPU_SAMPLE_AGE
+        ));
+        assert!(!is_cpu_sample_idle(
+            Some(prev),
+            42,
+            2_500_000,
+            mature_now,
+            max_delta_100ns,
+            DEFAULT_IDLE_TRIM_MIN_CPU_SAMPLE_AGE,
+            MAX_IDLE_CPU_SAMPLE_AGE
+        ));
+        assert!(!is_cpu_sample_idle(
+            Some(prev),
+            99,
+            1_000_000,
+            mature_now,
+            max_delta_100ns,
+            DEFAULT_IDLE_TRIM_MIN_CPU_SAMPLE_AGE,
+            MAX_IDLE_CPU_SAMPLE_AGE
+        ));
+    }
+
+    #[test]
+    fn idle_trimmer_dry_run_selects_and_sorts_candidates_after_baseline() {
+        // Calling trim_if_safe before min_cpu_sample_age elapses must not select any candidates.
+        let mut too_early = IdleTrimmer::new(IdleTrimPolicy {
+            min_ws_bytes: 1024 * 1024,
+            max_hard_fault_delta: u32::MAX,
+            dry_run: true,
+        })
+        .with_pressure_gate(false)
+        .with_min_cpu_sample_age(Duration::from_secs(60));
+        too_early.seed_cpu_baseline();
+        let early_report = too_early
+            .trim_if_safe()
+            .expect("too-early dry-run idle trim");
+        assert!(early_report.candidates.is_empty());
+
+        let min_sample_age = Duration::from_millis(50);
+        let max_pids = 5;
+        let mut trimmer = IdleTrimmer::new(IdleTrimPolicy {
+            min_ws_bytes: 1024 * 1024,
+            max_hard_fault_delta: u32::MAX,
+            dry_run: true,
+        })
+        .with_pressure_gate(false)
+        .with_min_cpu_sample_age(min_sample_age)
+        .with_max_pids_per_call(max_pids)
+        .with_max_idle_cpu_delta(Duration::from_millis(100));
+
+        trimmer.seed_cpu_baseline();
+        assert!(
+            !trimmer.last_cpu_samples.is_empty(),
+            "seed_cpu_baseline should record at least one PID sample"
+        );
+        std::thread::sleep(min_sample_age + Duration::from_millis(25));
+
+        let report = trimmer
+            .trim_if_safe()
+            .expect("dry-run idle trim after baseline");
+        assert!(report.dry_run);
+        assert_eq!(report.trimmed_count, 0);
+        assert!(report.scanned_pids > 0);
+        assert!(report.candidates.len() <= max_pids);
+
+        let self_pid = std::process::id();
+        for candidate in &report.candidates {
+            assert!(!candidate.trimmed);
+            assert_eq!(candidate.detail.as_deref(), Some("dry_run"));
+            assert_eq!(candidate.ws_before_bytes, candidate.ws_after_bytes);
+            assert!(candidate.ws_before_bytes > 1024 * 1024);
+            assert_ne!(candidate.pid, self_pid);
+            assert_ne!(Some(candidate.pid), report.foreground_pid);
+        }
+        for pair in report.candidates.windows(2) {
+            let a = &pair[0];
+            let b = &pair[1];
+            assert!(
+                a.ws_before_bytes > b.ws_before_bytes
+                    || (a.ws_before_bytes == b.ws_before_bytes && a.pid <= b.pid),
+                "candidates must be sorted by ws_before_bytes desc, then pid asc: {a:?} before {b:?}"
+            );
+        }
     }
 
     #[test]

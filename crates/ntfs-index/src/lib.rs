@@ -2225,7 +2225,19 @@ mod tests {
         idx_d.upsert(20, 5, "alpha", 0x20);
 
         let multi = Arc::new(MultiVolumeIndex::from_indexes(vec![idx_c, idx_d]));
-        let pipe_name = format!(r"\\.\pipe\win-turbo-index-test-{}", std::process::id());
+        static TEST_PIPE_SEQ: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(0);
+        let seq = TEST_PIPE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let ts_nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let pipe_name = format!(
+            r"\\.\pipe\win-turbo-index-test-{}-{}-{}",
+            std::process::id(),
+            ts_nanos,
+            seq
+        );
         let stop = Arc::new(AtomicBool::new(false));
 
         let srv_pipe = pipe_name.clone();

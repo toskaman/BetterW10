@@ -25,13 +25,13 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
-    /// Audit active power scheme AC settings and C-state guardrail (read-only).
+    /// Audit active power scheme settings, workstation availability (sleep/disk idle), and C-state guardrail (read-only).
     Audit {
         /// Output machine-readable JSON.
         #[arg(long)]
         json: bool,
     },
-    /// Clone active power scheme into "WinTurbo Low-Latency" with AC-only tuning.
+    /// Clone active power scheme into "WinTurbo Low-Latency" with AC low-latency tuning and AC/DC workstation availability (never sleep, 2h HDD spin-down).
     Apply {
         /// Destination path for backup manifest JSON.
         #[arg(long, default_value = DEFAULT_BACKUP_PATH)]
@@ -92,18 +92,29 @@ fn run(cli: Cli) -> Result<(), win_power::PowerError> {
                     "C-States preserved (IDLEDISABLE=0): {}",
                     report.c_states_preserved
                 );
+                println!(
+                    "Sleep/hibernate/wake timers disabled (AC & DC): {}",
+                    report.sleep_disabled
+                );
                 for s in &report.settings {
-                    println!(
-                        "  - {}: current={:?}, target={:?}{}",
-                        s.name,
-                        s.current_ac_value,
-                        s.target_ac_value,
-                        if s.read_only_guardrail {
-                            " [guardrail: untouched]"
-                        } else {
-                            ""
-                        }
-                    );
+                    if let Some(target_dc) = s.target_dc_value {
+                        println!(
+                            "  - {}: AC={:?} (target={:?}), DC={:?} (target={target_dc})",
+                            s.name, s.current_ac_value, s.target_ac_value, s.current_dc_value
+                        );
+                    } else {
+                        println!(
+                            "  - {}: current={:?}, target={:?}{}",
+                            s.name,
+                            s.current_ac_value,
+                            s.target_ac_value,
+                            if s.read_only_guardrail {
+                                " [guardrail: untouched]"
+                            } else {
+                                ""
+                            }
+                        );
+                    }
                 }
             }
         }
@@ -143,10 +154,22 @@ fn run(cli: Cli) -> Result<(), win_power::PowerError> {
                     println!("Backup manifest: {}", backup.display());
                 }
                 for c in &manifest.planned_changes {
-                    println!(
-                        "  - {}: {:?} -> {} [{}]",
-                        c.name, c.original_ac_value, c.target_ac_value, c.status
-                    );
+                    if let Some(target_dc) = c.target_dc_value {
+                        println!(
+                            "  - {}: AC {:?} -> {}, DC {:?} -> {} [{}]",
+                            c.name,
+                            c.original_ac_value,
+                            c.target_ac_value,
+                            c.original_dc_value,
+                            target_dc,
+                            c.status
+                        );
+                    } else {
+                        println!(
+                            "  - {}: {:?} -> {} [{}]",
+                            c.name, c.original_ac_value, c.target_ac_value, c.status
+                        );
+                    }
                 }
             }
         }

@@ -14,6 +14,7 @@
 
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
+use std::os::windows::process::CommandExt;
 use std::path::Path;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1404,6 +1405,11 @@ pub fn run_daemon(config: &DaemonConfig) -> GuardResult<DaemonSummary> {
         total_tamed_events += records.len() as u64;
     }
 
+    let rescan_interval = if matches!(backend, WatcherBackend::EtwKernelProcess) {
+        Duration::from_secs(60)
+    } else {
+        Duration::from_secs(10)
+    };
     let mut last_activity_check = Instant::now();
     let mut last_rescan = Instant::now();
     let mut last_prune = Instant::now();
@@ -1415,8 +1421,15 @@ pub fn run_daemon(config: &DaemonConfig) -> GuardResult<DaemonSummary> {
             }
         }
 
-        // Wait up to 250ms for a real-time process event from ETW or ToolHelp watcher.
-        match watcher.receiver().recv_timeout(Duration::from_millis(250)) {
+        let recv_wait = match deadline {
+            Some(end) => end
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(500)),
+            None => Duration::from_millis(500),
+        };
+
+        // Wait up to 500ms for a real-time process event from ETW or ToolHelp watcher.
+        match watcher.receiver().recv_timeout(recv_wait) {
             Ok(ProcessEvent::Started(pid)) => {
                 if taming_active {
                     if let Ok(TameOutcome::Tamed(_)) = controller.tame_pid(pid, false) {
@@ -1432,7 +1445,7 @@ pub fn run_daemon(config: &DaemonConfig) -> GuardResult<DaemonSummary> {
         }
 
         // Periodically evaluate user activity & fullscreen focus state.
-        if last_activity_check.elapsed() >= Duration::from_secs(1) {
+        if last_activity_check.elapsed() >= Duration::from_secs(2) {
             last_activity_check = Instant::now();
             if let Ok(activity) = query_user_activity() {
                 let want_tame = activity.should_tame(config.idle_restore_secs);
@@ -1451,7 +1464,7 @@ pub fn run_daemon(config: &DaemonConfig) -> GuardResult<DaemonSummary> {
             }
         }
 
-        if last_rescan.elapsed() >= Duration::from_secs(5) {
+        if last_rescan.elapsed() >= rescan_interval {
             last_rescan = Instant::now();
             if taming_active {
                 if let Ok(records) = controller.tame_matching_processes() {
@@ -1462,7 +1475,9 @@ pub fn run_daemon(config: &DaemonConfig) -> GuardResult<DaemonSummary> {
 
         if last_prune.elapsed() >= Duration::from_secs(10) {
             last_prune = Instant::now();
-            let _ = controller.prune_exited();
+            if controller.tracked_count() > 0 {
+                let _ = controller.prune_exited();
+            }
         }
     }
 
@@ -1529,9 +1544,16 @@ pub fn run_bench(duration_ms: u64, cpu_cap_pct: u8) -> GuardResult<BenchReport> 
     // Spawn a harmless CPU-light child (`cmd.exe` busy-loop) that `ChildCleanupGuard` always kills.
     let child = std::process::Command::new("cmd.exe")
         .args(["/C", "for /L %i in (1,1,5000000) do @set /a x=1+1 >nul"])
+        .creation_flags(NORMAL_PRIORITY_CLASS.0)
         .spawn()?;
     let child_guard = ChildCleanupGuard(child);
     let pid = child_guard.0.id();
+
+    // Normalize inherited I/O and page priorities in case the parent runner is throttled.
+    if let Some((h, _)) = open_process_for_tame(pid, false) {
+        let _ = set_process_io_priority(h.raw(), IoPriorityHint::Normal);
+        let _ = set_process_page_priority(h.raw(), MemoryPriority::Normal);
+    }
 
     // Give the child a brief moment to initialize before sampling.
     thread::sleep(Duration::from_millis(50));
@@ -1620,8 +1642,13 @@ mod tests {
     fn spawn_harmless_sleep_child() -> ChildCleanupGuard {
         let child = Command::new("cmd.exe")
             .args(["/C", "ping -n 30 127.0.0.1 >nul"])
+            .creation_flags(NORMAL_PRIORITY_CLASS.0)
             .spawn()
             .expect("spawn harmless cmd ping child");
+        if let Some((h, _)) = open_process_for_tame(child.id(), false) {
+            let _ = set_process_io_priority(h.raw(), IoPriorityHint::Normal);
+            let _ = set_process_page_priority(h.raw(), MemoryPriority::Normal);
+        }
         thread::sleep(Duration::from_millis(80));
         ChildCleanupGuard(child)
     }

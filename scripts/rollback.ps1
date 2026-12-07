@@ -76,6 +76,31 @@ function Test-HasProperty {
     return ($null -ne $InputObject.PSObject.Properties[$PropertyName])
 }
 
+function Invoke-NativeCommand {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$FilePath,
+        [string[]]$Arguments = @()
+    )
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        $rawOut = @(& $FilePath @Arguments 2>&1)
+        $exitCode = $LASTEXITCODE
+        $lines = New-Object 'System.Collections.Generic.List[string]'
+        foreach ($item in $rawOut) {
+            if ($null -ne $item) { $lines.Add($item.ToString()) }
+        }
+        return [ordered]@{
+            ExitCode = $exitCode
+            Output   = ($lines.ToArray() -join [Environment]::NewLine)
+        }
+    }
+    finally {
+        $ErrorActionPreference = $prevEap
+    }
+}
+
 function Stop-WinTurboProcessGracefully {
     [CmdletBinding(SupportsShouldProcess = $true)]
     param(
@@ -94,7 +119,7 @@ function Stop-WinTurboProcessGracefully {
                         [void]$p.CloseMainWindow()
                     }
                     else {
-                        & taskkill.exe /PID $p.Id 2>&1 | Out-Null
+                        [void](Invoke-NativeCommand -FilePath "taskkill.exe" -Arguments @("/PID", $p.Id.ToString()))
                     }
                 }
             }
@@ -141,19 +166,22 @@ function Restore-WindowsServiceState {
         $DefaultStartType
     }
 
-    $shouldStart = if ($BackupState -and (Test-HasProperty -InputObject $BackupState -PropertyName "wasRunning")) {
-        ($BackupState.wasRunning -eq $true) -or ($targetStart -ne "disabled")
+    $shouldStart = if ($targetStart -eq "disabled") {
+        $false
+    }
+    elseif ($BackupState -and (Test-HasProperty -InputObject $BackupState -PropertyName "wasRunning")) {
+        ($BackupState.wasRunning -eq $true)
     }
     else {
-        ($targetStart -ne "disabled")
+        ($targetStart -in @("auto", "delayed-auto"))
     }
 
     $svc = Get-Service -Name $Name -ErrorAction SilentlyContinue
     if ($null -ne $svc) {
         if ($PSCmdlet.ShouldProcess($Name, "Restore $Name start=$targetStart")) {
-            $cfgOut = & sc.exe config $Name start= $targetStart 2>&1
-            if ($LASTEXITCODE -ne 0) {
-                throw "Failed to restore $Name start type ($targetStart): $cfgOut"
+            $cfgRes = Invoke-NativeCommand -FilePath "sc.exe" -Arguments @("config", $Name, "start=", $targetStart)
+            if ($cfgRes.ExitCode -ne 0) {
+                throw "Failed to restore $Name start type ($targetStart): $($cfgRes.Output)"
             }
             if ($shouldStart -and $svc.Status -ne [System.ServiceProcess.ServiceControllerStatus]::Running) {
                 Start-Service -Name $Name -ErrorAction Stop
@@ -274,7 +302,7 @@ function Remove-HostsFreeboxEntry {
             $newText = ($kept.ToArray()) -join "`r`n"
             if (-not [string]::IsNullOrEmpty($newText)) { $newText += "`r`n" }
             [System.IO.File]::WriteAllText($hostsPath, $newText, [System.Text.UTF8Encoding]::new($false))
-            & ipconfig.exe /flushdns 2>&1 | Out-Null
+            [void](Invoke-NativeCommand -FilePath "ipconfig.exe" -Arguments @("/flushdns"))
             Write-Host "[HOSTS] Stripped $removed # win-explorer-fix-freebox entry(ies) and flushed DNS"
         }
     }
@@ -288,16 +316,26 @@ function Remove-DesktopRevertFolder {
         [string]$Backup.desktopRevertDir
     }
     else {
-        $baseDesktop = if (-not [string]::IsNullOrWhiteSpace($env:USERPROFILE)) {
+        $specialDesktop = [System.Environment]::GetFolderPath([System.Environment+SpecialFolder]::DesktopDirectory)
+        $baseDesktop = if (-not [string]::IsNullOrWhiteSpace($specialDesktop)) {
+            $specialDesktop
+        }
+        elseif (-not [string]::IsNullOrWhiteSpace($env:USERPROFILE)) {
             Join-Path $env:USERPROFILE "Desktop"
         }
         else {
-            [Environment]::GetFolderPath("Desktop")
+            [System.Environment]::GetFolderPath([System.Environment+SpecialFolder]::Desktop)
+        }
+        if ([string]::IsNullOrWhiteSpace($baseDesktop) -and -not [string]::IsNullOrWhiteSpace($env:PUBLIC)) {
+            $baseDesktop = Join-Path $env:PUBLIC "Desktop"
+        }
+        if ([string]::IsNullOrWhiteSpace($baseDesktop)) {
+            return
         }
         Join-Path $baseDesktop "Revert-BetterW10"
     }
 
-    if (-not (Test-Path -LiteralPath $revertDir)) { return }
+    if ([string]::IsNullOrWhiteSpace($revertDir) -or -not (Test-Path -LiteralPath $revertDir)) { return }
 
     $selfRevertEnv = [Environment]::GetEnvironmentVariable("WINTURBO_REVERT_SELF")
     $runningFromInside = $false
@@ -330,6 +368,9 @@ if (-not $WhatIfPreference -and -not (Test-IsAdministrator)) {
     throw "rollback.ps1 must be run from an elevated (Administrator) PowerShell session."
 }
 
+$BackupPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($BackupPath)
+$resolvedDefaultBinDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($BinDir)
+
 $backup = $null
 if (Test-Path -LiteralPath $BackupPath) {
     $rawJson = [System.IO.File]::ReadAllText($BackupPath, [System.Text.Encoding]::UTF8)
@@ -340,9 +381,9 @@ else {
     Write-Host "[BACKUP] No backup-state.json at $BackupPath; using standard Windows defaults."
 }
 
-$effectiveBinDir = if ($backup -and $backup.binDir) { [string]$backup.binDir } else { [System.IO.Path]::GetFullPath($BinDir) }
-$effectiveSvcName = if ($backup -and $backup.serviceName) { [string]$backup.serviceName } else { $ServiceName }
-$effectiveTaskName = if ($backup -and $backup.scheduledTaskName) { [string]$backup.scheduledTaskName } else { $TaskName }
+$effectiveBinDir = if ($backup -and (Test-HasProperty -InputObject $backup -PropertyName "binDir") -and -not [string]::IsNullOrWhiteSpace([string]$backup.binDir)) { [string]$backup.binDir } else { $resolvedDefaultBinDir }
+$effectiveSvcName = if ($backup -and (Test-HasProperty -InputObject $backup -PropertyName "serviceName") -and -not [string]::IsNullOrWhiteSpace([string]$backup.serviceName)) { [string]$backup.serviceName } else { $ServiceName }
+$effectiveTaskName = if ($backup -and (Test-HasProperty -InputObject $backup -PropertyName "scheduledTaskName") -and -not [string]::IsNullOrWhiteSpace([string]$backup.scheduledTaskName)) { [string]$backup.scheduledTaskName } else { $TaskName }
 
 # 1. Stop & delete WinTurboIndex service
 $wtSvc = Get-Service -Name $effectiveSvcName -ErrorAction SilentlyContinue
@@ -358,9 +399,9 @@ if ($null -ne $wtSvc) {
                 Start-Sleep -Milliseconds 500
             }
         }
-        $delOut = & sc.exe delete $effectiveSvcName 2>&1
-        if ($LASTEXITCODE -ne 0 -and $LASTEXITCODE -ne 1060) {
-            throw "sc.exe delete $effectiveSvcName failed (exit $LASTEXITCODE): $delOut"
+        $delRes = Invoke-NativeCommand -FilePath "sc.exe" -Arguments @("delete", $effectiveSvcName)
+        if ($delRes.ExitCode -ne 0 -and $delRes.ExitCode -ne 1060) {
+            throw "sc.exe delete $effectiveSvcName failed (exit $($delRes.ExitCode)): $($delRes.Output)"
         }
         # Wait for SCM deletion to complete
         for ($i = 0; $i -lt 30; $i++) {
@@ -400,7 +441,8 @@ if ($backup -and (Test-HasProperty -InputObject $backup -PropertyName "ifeoTaskm
     if (Test-Path -LiteralPath $ifeoKeyPath) {
         if ($PSCmdlet.ShouldProcess($ifeoKeyPath, "Remove or restore legacy IFEO Debugger value")) {
             $hadDebugger = (Test-HasProperty -InputObject $backup.ifeoTaskmgr -PropertyName "hadDebugger") -and ($backup.ifeoTaskmgr.hadDebugger -eq $true)
-            if ($hadDebugger) {
+            $hasOrigDebugger = (Test-HasProperty -InputObject $backup.ifeoTaskmgr -PropertyName "originalDebugger") -and ($null -ne $backup.ifeoTaskmgr.originalDebugger)
+            if ($hadDebugger -and $hasOrigDebugger) {
                 Set-ItemProperty -LiteralPath $ifeoKeyPath -Name "Debugger" -Value ([string]$backup.ifeoTaskmgr.originalDebugger) -Type String
             }
             else {
@@ -439,14 +481,28 @@ if ($PSCmdlet.ShouldProcess("HKCU:\Environment\Path", "Remove $effectiveBinDir f
                 }
 
                 $newRaw = ($kept.ToArray()) -join ';'
-                if ($backup -and $backup.userPath -and -not $backup.userPath.hadValue -and [string]::IsNullOrEmpty($newRaw)) {
+                $userPathHadValue = if ($backup -and (Test-HasProperty -InputObject $backup -PropertyName "userPath") -and $null -ne $backup.userPath -and (Test-HasProperty -InputObject $backup.userPath -PropertyName "hadValue")) {
+                    [bool]$backup.userPath.hadValue
+                }
+                else {
+                    $true
+                }
+                if ($backup -and -not $userPathHadValue -and [string]::IsNullOrEmpty($newRaw)) {
                     $envWriteKey.DeleteValue($pathValName, $false)
                 }
                 else {
                     $envWriteKey.SetValue($pathValName, $newRaw, $valueKind)
                 }
-                Send-EnvironmentSettingChange
                 Write-Host "[PATH] Removed $effectiveBinDir from User PATH"
+            }
+            $wtPathValName = $valNames | Where-Object { $_ -ieq "WINTURBO_WT_PATH" } | Select-Object -First 1
+            if ($wtPathValName) {
+                $envWriteKey.DeleteValue($wtPathValName, $false)
+                Remove-Item -LiteralPath "Env:\WINTURBO_WT_PATH" -ErrorAction SilentlyContinue
+                Write-Host "[ENV] Removed User WINTURBO_WT_PATH"
+            }
+            if ($pathValName -or $wtPathValName) {
+                Send-EnvironmentSettingChange
             }
         }
         finally {
@@ -506,7 +562,8 @@ foreach ($opt in $optionalCandidates) {
     }
 }
 
-# Stop any remaining win-bg.exe launchers after all child daemons have exited cleanly
+# Stop startup pre-warmer if running, then any remaining win-bg.exe launchers after child daemons exit cleanly
+Stop-WinTurboProcessGracefully -ProcessName "win-startup-cache" -TimeoutMs 2000
 Stop-WinTurboProcessGracefully -ProcessName "win-bg" -TimeoutMs 2000
 
 $existingTask = Get-ScheduledTask -TaskName $effectiveTaskName -ErrorAction SilentlyContinue
@@ -530,20 +587,23 @@ foreach ($opt in $optionalTasksToVerify) {
     }
 }
 
-$clipKeyPath = if ($backup -and $backup.clipboard -and $backup.clipboard.keyPath) {
-    [string]$backup.clipboard.keyPath
+$clipBackup = if ($backup -and (Test-HasProperty -InputObject $backup -PropertyName "clipboard")) { $backup.clipboard } else { $null }
+$clipKeyPath = if ($null -ne $clipBackup -and (Test-HasProperty -InputObject $clipBackup -PropertyName "keyPath") -and -not [string]::IsNullOrWhiteSpace([string]$clipBackup.keyPath)) {
+    [string]$clipBackup.keyPath
 }
 else {
     "HKCU:\Software\Microsoft\Clipboard"
 }
 
 if ($PSCmdlet.ShouldProcess($clipKeyPath, "Restore EnableClipboardHistory")) {
-    if ($backup -and $backup.clipboard) {
-        if ($backup.clipboard.hadValue) {
+    if ($null -ne $clipBackup) {
+        $clipHadValue = (Test-HasProperty -InputObject $clipBackup -PropertyName "hadValue") -and ($clipBackup.hadValue -eq $true)
+        $clipHasOrig = (Test-HasProperty -InputObject $clipBackup -PropertyName "originalValue") -and ($null -ne $clipBackup.originalValue)
+        if ($clipHadValue -and $clipHasOrig) {
             if (-not (Test-Path -LiteralPath $clipKeyPath)) {
                 New-Item -Path $clipKeyPath -Force | Out-Null
             }
-            Set-ItemProperty -LiteralPath $clipKeyPath -Name "EnableClipboardHistory" -Value ([int]$backup.clipboard.originalValue) -Type DWord
+            Set-ItemProperty -LiteralPath $clipKeyPath -Name "EnableClipboardHistory" -Value ([int]$clipBackup.originalValue) -Type DWord
         }
         elseif (Test-Path -LiteralPath $clipKeyPath) {
             $clipItem = Get-Item -LiteralPath $clipKeyPath
@@ -551,7 +611,8 @@ if ($PSCmdlet.ShouldProcess($clipKeyPath, "Restore EnableClipboardHistory")) {
                 Remove-ItemProperty -LiteralPath $clipKeyPath -Name "EnableClipboardHistory" -Force
             }
             $refreshedClip = Get-Item -LiteralPath $clipKeyPath
-            if (-not $backup.clipboard.keyExisted -and $refreshedClip.ValueCount -eq 0 -and $refreshedClip.SubKeyCount -eq 0) {
+            $clipKeyExisted = if (Test-HasProperty -InputObject $clipBackup -PropertyName "keyExisted") { [bool]$clipBackup.keyExisted } else { $true }
+            if (-not $clipKeyExisted -and $refreshedClip.ValueCount -eq 0 -and $refreshedClip.SubKeyCount -eq 0) {
                 Remove-Item -LiteralPath $clipKeyPath -Force
             }
         }
@@ -572,9 +633,9 @@ $powerBackupPath = Join-Path $backupsDir "power-backup.json"
 $winPowerExe = Join-Path $effectiveBinDir "win-power.exe"
 if ((Test-Path -LiteralPath $powerBackupPath) -and (Test-Path -LiteralPath $winPowerExe)) {
     if ($PSCmdlet.ShouldProcess($powerBackupPath, "Restore power scheme via win-power.exe")) {
-        $powOut = & $winPowerExe restore --backup $powerBackupPath 2>&1
-        if ($LASTEXITCODE -ne 0) {
-            Write-Warning "[POWER] win-power restore returned exit ${LASTEXITCODE}: $powOut"
+        $powRes = Invoke-NativeCommand -FilePath $winPowerExe -Arguments @("restore", $powerBackupPath)
+        if ($powRes.ExitCode -ne 0) {
+            Write-Warning "[POWER] win-power restore returned exit $($powRes.ExitCode): $($powRes.Output)"
         }
         else {
             Write-Host "[POWER] Restored power plan from $powerBackupPath"
@@ -586,9 +647,9 @@ $explorerBackupPath = Join-Path $backupsDir "explorer-backup.json"
 $winExplorerFixExe = Join-Path $effectiveBinDir "win-explorer-fix.exe"
 if ((Test-Path -LiteralPath $explorerBackupPath) -and (Test-Path -LiteralPath $winExplorerFixExe)) {
     if ($PSCmdlet.ShouldProcess($explorerBackupPath, "Restore Explorer settings via win-explorer-fix.exe")) {
-        $expOut = & $winExplorerFixExe restore --backup $explorerBackupPath --apply 2>&1
-        if ($LASTEXITCODE -ne 0) {
-            Write-Warning "[EXPLORER] win-explorer-fix restore returned exit ${LASTEXITCODE}: $expOut"
+        $expRes = Invoke-NativeCommand -FilePath $winExplorerFixExe -Arguments @("restore", $explorerBackupPath)
+        if ($expRes.ExitCode -ne 0) {
+            Write-Warning "[EXPLORER] win-explorer-fix restore returned exit $($expRes.ExitCode): $($expRes.Output)"
         }
         else {
             Write-Host "[EXPLORER] Restored Explorer settings from $explorerBackupPath"
@@ -600,9 +661,9 @@ $svcOptBackupPath = Join-Path $backupsDir "svc-opt-backup.json"
 $winSvcOptExe = Join-Path $effectiveBinDir "win-svc-opt.exe"
 if ((Test-Path -LiteralPath $svcOptBackupPath) -and (Test-Path -LiteralPath $winSvcOptExe)) {
     if ($PSCmdlet.ShouldProcess($svcOptBackupPath, "Restore services via win-svc-opt.exe")) {
-        $svcOut = & $winSvcOptExe restore --backup $svcOptBackupPath --apply 2>&1
-        if ($LASTEXITCODE -ne 0) {
-            Write-Warning "[SVC-OPT] win-svc-opt restore returned exit ${LASTEXITCODE}: $svcOut"
+        $svcRes = Invoke-NativeCommand -FilePath $winSvcOptExe -Arguments @("restore", "--backup", $svcOptBackupPath, "--apply")
+        if ($svcRes.ExitCode -ne 0) {
+            Write-Warning "[SVC-OPT] win-svc-opt restore returned exit $($svcRes.ExitCode): $($svcRes.Output)"
         }
         else {
             Write-Host "[SVC-OPT] Restored services from $svcOptBackupPath"
@@ -614,9 +675,9 @@ $taskOptBackupPath = Join-Path $backupsDir "task-opt-backup.json"
 $winTaskOptExe = Join-Path $effectiveBinDir "win-task-opt.exe"
 if ((Test-Path -LiteralPath $taskOptBackupPath) -and (Test-Path -LiteralPath $winTaskOptExe)) {
     if ($PSCmdlet.ShouldProcess($taskOptBackupPath, "Restore scheduled tasks via win-task-opt.exe")) {
-        $taskOut = & $winTaskOptExe restore --backup $taskOptBackupPath --apply 2>&1
-        if ($LASTEXITCODE -ne 0) {
-            Write-Warning "[TASK-OPT] win-task-opt restore returned exit ${LASTEXITCODE}: $taskOut"
+        $taskRes = Invoke-NativeCommand -FilePath $winTaskOptExe -Arguments @("restore", "--backup", $taskOptBackupPath, "--apply")
+        if ($taskRes.ExitCode -ne 0) {
+            Write-Warning "[TASK-OPT] win-task-opt restore returned exit $($taskRes.ExitCode): $($taskRes.Output)"
         }
         else {
             Write-Host "[TASK-OPT] Restored scheduled tasks from $taskOptBackupPath"
@@ -628,9 +689,9 @@ $werBackupPath = Join-Path $backupsDir "wer-backup.json"
 $winCrashGuardExe = Join-Path $effectiveBinDir "win-crash-guard.exe"
 if ((Test-Path -LiteralPath $werBackupPath) -and (Test-Path -LiteralPath $winCrashGuardExe)) {
     if ($PSCmdlet.ShouldProcess($werBackupPath, "Restore WER LocalDumps via win-crash-guard.exe")) {
-        $werOut = & $winCrashGuardExe wer-restore --backup $werBackupPath --apply 2>&1
-        if ($LASTEXITCODE -ne 0) {
-            Write-Warning "[CRASH-GUARD] win-crash-guard wer-restore returned exit ${LASTEXITCODE}: $werOut"
+        $werRes = Invoke-NativeCommand -FilePath $winCrashGuardExe -Arguments @("wer-restore", "--backup", $werBackupPath, "--apply")
+        if ($werRes.ExitCode -ne 0) {
+            Write-Warning "[CRASH-GUARD] win-crash-guard wer-restore returned exit $($werRes.ExitCode): $($werRes.Output)"
         }
         else {
             Write-Host "[CRASH-GUARD] Restored WER LocalDumps from $werBackupPath"
@@ -642,9 +703,9 @@ $pagefileBackupPath = Join-Path $backupsDir "pagefile-backup.json"
 $winMemExe = Join-Path $effectiveBinDir "win-mem.exe"
 if ((Test-Path -LiteralPath $pagefileBackupPath) -and (Test-Path -LiteralPath $winMemExe)) {
     if ($PSCmdlet.ShouldProcess($pagefileBackupPath, "Restore PagingFiles registry via win-mem.exe")) {
-        $pfOut = & $winMemExe pagefile restore --backup $pagefileBackupPath --apply 2>&1
-        if ($LASTEXITCODE -ne 0) {
-            Write-Warning "[PAGEFILE] win-mem pagefile restore returned exit ${LASTEXITCODE}: $pfOut"
+        $pfRes = Invoke-NativeCommand -FilePath $winMemExe -Arguments @("pagefile", "restore", "--backup", $pagefileBackupPath, "--apply")
+        if ($pfRes.ExitCode -ne 0) {
+            Write-Warning "[PAGEFILE] win-mem pagefile restore returned exit $($pfRes.ExitCode): $($pfRes.Output)"
         }
         else {
             Write-Host "[PAGEFILE] Restored PagingFiles from $pagefileBackupPath"
@@ -652,9 +713,38 @@ if ((Test-Path -LiteralPath $pagefileBackupPath) -and (Test-Path -LiteralPath $w
     }
 }
 
+$netBackupPath = Join-Path $backupsDir "net-backup.json"
+$winNetExe = Join-Path $effectiveBinDir "win-net.exe"
+if ((Test-Path -LiteralPath $netBackupPath) -and (Test-Path -LiteralPath $winNetExe)) {
+    if ($PSCmdlet.ShouldProcess($netBackupPath, "Restore network settings via win-net.exe")) {
+        $netRes = Invoke-NativeCommand -FilePath $winNetExe -Arguments @("restore", $netBackupPath)
+        if ($netRes.ExitCode -ne 0) {
+            Write-Warning "[NET] win-net restore returned exit $($netRes.ExitCode): $($netRes.Output)"
+        }
+        else {
+            Write-Host "[NET] Restored network settings from $netBackupPath"
+        }
+    }
+}
+
+$ioBackupPath = Join-Path $backupsDir "io-boost-backup.json"
+$winIoBoostExe = Join-Path $effectiveBinDir "win-io-boost.exe"
+if ((Test-Path -LiteralPath $ioBackupPath) -and (Test-Path -LiteralPath $winIoBoostExe)) {
+    if ($PSCmdlet.ShouldProcess($ioBackupPath, "Restore I/O boost settings via win-io-boost.exe")) {
+        $ioRes = Invoke-NativeCommand -FilePath $winIoBoostExe -Arguments @("restore", $ioBackupPath)
+        if ($ioRes.ExitCode -ne 0) {
+            Write-Warning "[IO-BOOST] win-io-boost restore returned exit $($ioRes.ExitCode): $($ioRes.Output)"
+        }
+        else {
+            Write-Host "[IO-BOOST] Restored I/O boost settings from $ioBackupPath"
+        }
+    }
+}
+
 $warmTask = Get-ScheduledTask -TaskName "WinTurboStartupWarm" -ErrorAction SilentlyContinue
 if ($null -ne $warmTask) {
-    if ($PSCmdlet.ShouldProcess("WinTurboStartupWarm", "Unregister startup warm scheduled task")) {
+    if ($PSCmdlet.ShouldProcess("WinTurboStartupWarm", "Stop and unregister startup warm scheduled task")) {
+        Stop-ScheduledTask -TaskName "WinTurboStartupWarm" -ErrorAction SilentlyContinue
         Unregister-ScheduledTask -TaskName "WinTurboStartupWarm" -Confirm:$false
         Write-Host "[TASK] Unregistered WinTurboStartupWarm"
     }
@@ -683,9 +773,10 @@ if (-not $WhatIfPreference) {
         Test-ServiceRestoredState -Name "SysMain" -ExpectedStart ([string]$sysMainRestoreInfo.targetStart) -ShouldBeRunning ([bool]$sysMainRestoreInfo.shouldStart) -Failures $failures
     }
 
-    # Check User PATH clean
+    # Check User PATH clean & WINTURBO_WT_PATH absent
     $envCheckKey = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey("Environment", $false)
     $pathHasBin = $false
+    $wtPathPresent = $false
     if ($null -ne $envCheckKey) {
         try {
             $valNames = @($envCheckKey.GetValueNames())
@@ -700,6 +791,10 @@ if (-not $WhatIfPreference) {
                     }
                 }
             }
+            $wtPathValNameCheck = $valNames | Where-Object { $_ -ieq "WINTURBO_WT_PATH" } | Select-Object -First 1
+            if ($wtPathValNameCheck) {
+                $wtPathPresent = $true
+            }
         }
         finally {
             $envCheckKey.Dispose()
@@ -710,6 +805,12 @@ if (-not $WhatIfPreference) {
     }
     else {
         Write-Host "[VERIFY PASS] User PATH clean"
+    }
+    if ($wtPathPresent) {
+        $failures.Add("User WINTURBO_WT_PATH environment variable still exists")
+    }
+    else {
+        Write-Host "[VERIFY PASS] User WINTURBO_WT_PATH absent"
     }
 
     # Check Scheduled Task & Daemon stopped
@@ -736,6 +837,13 @@ if (-not $WhatIfPreference) {
         else {
             Write-Host "[VERIFY PASS] Optional task $checkTaskName absent and daemon stopped"
         }
+    }
+
+    if ($null -ne (Get-ScheduledTask -TaskName "WinTurboStartupWarm" -ErrorAction SilentlyContinue)) {
+        $failures.Add("Scheduled task WinTurboStartupWarm still exists")
+    }
+    else {
+        Write-Host "[VERIFY PASS] Task WinTurboStartupWarm absent"
     }
 
     if (Get-Process -Name "win-bg" -ErrorAction SilentlyContinue) {

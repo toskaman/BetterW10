@@ -13,6 +13,46 @@ use win_guard::{
     snapshot_processes, stop_requested, DaemonConfig, GuardController, GuardPolicy, GuardResult,
     TameOutcome, TamePriority,
 };
+use win_safe::{to_wide_null, OwnedHandle};
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
+use windows::Win32::System::Threading::{CreateMutexW, ReleaseMutex};
+
+const DAEMON_MUTEX_NAME: &str = r"Local\WinTurboGuard";
+const DAEMON_MUTEX_RETRY_ATTEMPTS: usize = 3;
+const DAEMON_MUTEX_RETRY_DELAY: Duration = Duration::from_millis(250);
+
+struct DaemonInstanceGuard {
+    handle: OwnedHandle,
+}
+
+impl Drop for DaemonInstanceGuard {
+    fn drop(&mut self) {
+        // SAFETY: `self.handle` is a valid mutex handle owned by this process via `CreateMutexW`.
+        let _ = unsafe { ReleaseMutex(self.handle.raw()) };
+    }
+}
+
+fn acquire_daemon_instance_mutex() -> GuardResult<Option<DaemonInstanceGuard>> {
+    let wide_name = to_wide_null(DAEMON_MUTEX_NAME);
+    for attempt in 0..DAEMON_MUTEX_RETRY_ATTEMPTS {
+        // SAFETY: `wide_name` is NUL-terminated UTF-16 and `None` uses default security attributes.
+        let raw_handle = unsafe { CreateMutexW(None, true, PCWSTR(wide_name.as_ptr())) }?;
+        // SAFETY: `GetLastError` is always safe to call immediately after `CreateMutexW`.
+        let last_err = unsafe { GetLastError() };
+        // SAFETY: `raw_handle` was returned as `Ok` by `CreateMutexW` and is owned by this scope.
+        let owned =
+            unsafe { OwnedHandle::from_raw(raw_handle, "CreateMutexW(Local\\WinTurboGuard)") }?;
+        if last_err != ERROR_ALREADY_EXISTS {
+            return Ok(Some(DaemonInstanceGuard { handle: owned }));
+        }
+        drop(owned);
+        if attempt + 1 < DAEMON_MUTEX_RETRY_ATTEMPTS {
+            thread::sleep(DAEMON_MUTEX_RETRY_DELAY);
+        }
+    }
+    Ok(None)
+}
 
 #[global_allocator]
 static GLOBAL: win_safe::MiMalloc = win_safe::MiMalloc;
@@ -111,6 +151,12 @@ struct TameCliReport {
     restored_count: usize,
 }
 
+#[derive(Debug, Serialize)]
+struct AlreadyRunningReport {
+    status: &'static str,
+    mutex: &'static str,
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     match dispatch(cli) {
@@ -146,13 +192,32 @@ fn dispatch(cli: Cli) -> GuardResult<()> {
             idle_priority,
             duration_secs,
             json,
-        } => cmd_daemon(
-            idle_restore_secs,
-            cpu_cap_pct,
-            idle_priority,
-            duration_secs,
-            json,
-        ),
+        } => {
+            let Some(_instance_guard) = acquire_daemon_instance_mutex()? else {
+                if json {
+                    let payload = AlreadyRunningReport {
+                        status: "already_running",
+                        mutex: DAEMON_MUTEX_NAME,
+                    };
+                    println!(
+                        "{}",
+                        serde_json::to_string(&payload).map_err(std::io::Error::other)?
+                    );
+                } else {
+                    eprintln!(
+                        "win-guard daemon is already running ({DAEMON_MUTEX_NAME}); exiting cleanly."
+                    );
+                }
+                return Ok(());
+            };
+            cmd_daemon(
+                idle_restore_secs,
+                cpu_cap_pct,
+                idle_priority,
+                duration_secs,
+                json,
+            )
+        }
         Commands::Bench {
             duration_ms,
             cpu_cap_pct,

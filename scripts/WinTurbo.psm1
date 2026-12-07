@@ -38,13 +38,14 @@ function Resolve-WinTurboExecutable {
         }
     }
 
+    $candidates.Add((Join-Path -Path $repoRoot -ChildPath 'bin\wt.exe'))
     $candidates.Add((Join-Path -Path $repoRoot -ChildPath 'target\release\wt.exe'))
     $candidates.Add((Join-Path -Path $repoRoot -ChildPath 'target\debug\wt.exe'))
     $candidates.Add((Join-Path -Path $PSScriptRoot -ChildPath 'wt.exe'))
 
     foreach ($candidate in $candidates) {
         if (-not [string]::IsNullOrWhiteSpace($candidate) -and (Test-Path -LiteralPath $candidate -PathType Leaf)) {
-            return (Resolve-Path -LiteralPath $candidate).Path
+            return (Resolve-Path -LiteralPath $candidate).ProviderPath
         }
     }
 
@@ -55,15 +56,17 @@ function Get-FastFileHash {
     [CmdletBinding(DefaultParameterSetName = 'Path')]
     param(
         [Parameter(ParameterSetName = 'Path', Mandatory = $true, Position = 0, ValueFromPipeline = $true, ValueFromPipelineByPropertyName = $true)]
-        [Alias('FullName')]
         [string[]]$Path,
 
         [Parameter(ParameterSetName = 'LiteralPath', Mandatory = $true, ValueFromPipelineByPropertyName = $true)]
-        [Alias('PSPath')]
+        [Alias('PSPath', 'FullName')]
         [string[]]$LiteralPath,
 
+        [Parameter(ParameterSetName = 'Stream', Mandatory = $true)]
+        [System.IO.Stream]$InputStream,
+
         [Parameter(Position = 1)]
-        [ValidateSet('SHA256', 'BLAKE3')]
+        [ValidateSet('SHA1', 'SHA256', 'SHA384', 'SHA512', 'MD5', 'BLAKE3')]
         [string]$Algorithm = 'SHA256',
 
         [Parameter()]
@@ -72,42 +75,64 @@ function Get-FastFileHash {
     )
 
     begin {
-        $wtExe = Resolve-WinTurboExecutable
-        $algoArg = $Algorithm.ToLowerInvariant()
+        $delegateToBuiltin = ($PSCmdlet.ParameterSetName -eq 'Stream') -or
+            $PSBoundParameters.ContainsKey('InputStream') -or
+            ($Algorithm -in @('MD5', 'SHA1', 'SHA384', 'SHA512'))
+        if (-not $delegateToBuiltin) {
+            $wtExe = Resolve-WinTurboExecutable
+            $algoArg = $Algorithm.ToLowerInvariant()
+        }
     }
 
     process {
-        $targets = New-Object System.Collections.Generic.List[string]
-
-        if ($PSCmdlet.ParameterSetName -eq 'LiteralPath') {
-            foreach ($lp in $LiteralPath) {
-                $resolved = Resolve-Path -LiteralPath $lp -ErrorAction Stop
-                foreach ($item in $resolved) { $targets.Add($item.ProviderPath) }
+        if ($delegateToBuiltin) {
+            if (($PSCmdlet.ParameterSetName -eq 'Stream' -or $PSBoundParameters.ContainsKey('InputStream')) -and $Algorithm -eq 'BLAKE3') {
+                throw "Algorithm 'BLAKE3' is not supported with -InputStream."
+            }
+            if ($PSBoundParameters.ContainsKey('Threads')) {
+                $delegateParams = @{}
+                foreach ($key in $PSBoundParameters.Keys) {
+                    if ($key -ne 'Threads') {
+                        $delegateParams[$key] = $PSBoundParameters[$key]
+                    }
+                }
+                Microsoft.PowerShell.Utility\Get-FileHash @delegateParams
+            } else {
+                Microsoft.PowerShell.Utility\Get-FileHash @PSBoundParameters
             }
         } else {
-            foreach ($p in $Path) {
-                $resolved = Resolve-Path -Path $p -ErrorAction Stop
-                foreach ($item in $resolved) { $targets.Add($item.ProviderPath) }
-            }
-        }
+            $targets = New-Object System.Collections.Generic.List[string]
 
-        foreach ($target in $targets) {
-            $cliArgs = @('hash', $target, '--algo', $algoArg, '--json')
-            if ($PSBoundParameters.ContainsKey('Threads')) {
-                $cliArgs += @('--threads', $Threads.ToString())
-            }
-
-            $raw = & $wtExe @cliArgs
-            if ($LASTEXITCODE -ne 0) {
-                throw "wt hash failed (exit $LASTEXITCODE) for '$target'."
+            if ($PSCmdlet.ParameterSetName -eq 'LiteralPath') {
+                foreach ($lp in $LiteralPath) {
+                    $resolved = Resolve-Path -LiteralPath $lp -ErrorAction Stop
+                    foreach ($item in $resolved) { $targets.Add($item.ProviderPath) }
+                }
+            } else {
+                foreach ($p in $Path) {
+                    $resolved = Resolve-Path -Path $p -ErrorAction Stop
+                    foreach ($item in $resolved) { $targets.Add($item.ProviderPath) }
+                }
             }
 
-            $report = ($raw -join [Environment]::NewLine) | ConvertFrom-Json
-            foreach ($entry in $report.entries) {
-                [PSCustomObject]@{
-                    Algorithm = [string]$entry.algorithm
-                    Hash      = ([string]$entry.hash).ToUpperInvariant()
-                    Path      = [string]$entry.path
+            foreach ($target in $targets) {
+                $cliArgs = @('hash', $target, '--algo', $algoArg, '--json')
+                if ($PSBoundParameters.ContainsKey('Threads')) {
+                    $cliArgs += @('--threads', $Threads.ToString())
+                }
+
+                $raw = & $wtExe @cliArgs
+                if ($LASTEXITCODE -ne 0) {
+                    throw "wt hash failed (exit $LASTEXITCODE) for '$target'."
+                }
+
+                $report = ($raw -join [Environment]::NewLine) | ConvertFrom-Json
+                foreach ($entry in $report.entries) {
+                    [PSCustomObject]@{
+                        Algorithm = [string]$entry.algorithm
+                        Hash      = ([string]$entry.hash).ToUpperInvariant()
+                        Path      = [string]$entry.path
+                    }
                 }
             }
         }
@@ -121,6 +146,7 @@ function Compress-FastArchive {
         [string[]]$Path,
 
         [Parameter(ParameterSetName = 'LiteralPath', Mandatory = $true, ValueFromPipelineByPropertyName = $true)]
+        [Alias('PSPath')]
         [string[]]$LiteralPath,
 
         [Parameter(Mandatory = $true, Position = 1)]
@@ -168,6 +194,7 @@ function Compress-FastArchive {
                   $dst.EndsWith('.lz4', [System.StringComparison]::OrdinalIgnoreCase))) {
             $dst = "$dst.zip"
         }
+        $dst = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($dst)
 
         if (Test-Path -LiteralPath $dst) {
             if ($Force) {
@@ -219,11 +246,12 @@ function Compress-FastArchive {
 function Expand-FastArchive {
     [CmdletBinding(DefaultParameterSetName = 'Path')]
     param(
-        [Parameter(ParameterSetName = 'Path', Mandatory = $true, Position = 0, ValueFromPipeline = $true, ValueFromPipelineByPropertyName = $true)]
-        [string]$Path,
+        [Parameter(ParameterSetName = 'Path', Mandatory = $true, Position = 0, ValueFromPipeline = $true)]
+        [string[]]$Path,
 
         [Parameter(ParameterSetName = 'LiteralPath', Mandatory = $true, ValueFromPipelineByPropertyName = $true)]
-        [string]$LiteralPath,
+        [Alias('PSPath')]
+        [string[]]$LiteralPath,
 
         [Parameter(Position = 1)]
         [string]$DestinationPath = (Get-Location).ProviderPath,
@@ -232,25 +260,123 @@ function Expand-FastArchive {
         [switch]$Force
     )
 
-    $wtExe = Resolve-WinTurboExecutable
-    $archivePath = if ($PSCmdlet.ParameterSetName -eq 'LiteralPath') {
-        (Resolve-Path -LiteralPath $LiteralPath -ErrorAction Stop).ProviderPath
-    } else {
-        (Resolve-Path -Path $Path -ErrorAction Stop).ProviderPath
+    begin {
+        $wtExe = Resolve-WinTurboExecutable
+        $dstResolved = $null
+
+        $supportsForceFlag = $false
+        if ($Force) {
+            try {
+                $unpackHelp = (& $wtExe 'unpack' '--help' 2>&1) -join "`n"
+                if ($unpackHelp -match '(?m)(?:^|\s)--force(?:\s|,|$)') {
+                    $supportsForceFlag = $true
+                }
+            } catch {
+                $supportsForceFlag = $false
+            }
+        }
     }
 
-    if (-not (Test-Path -LiteralPath $DestinationPath)) {
-        New-Item -ItemType Directory -Path $DestinationPath -Force | Out-Null
-    }
-    $dstResolved = (Resolve-Path -LiteralPath $DestinationPath -ErrorAction Stop).ProviderPath
+    process {
+        $targets = New-Object System.Collections.Generic.List[string]
 
-    $null = $Force
-    $raw = & $wtExe 'unpack' $archivePath $dstResolved '--json'
-    if ($LASTEXITCODE -ne 0) {
-        throw "wt unpack failed (exit $LASTEXITCODE) for '$archivePath'."
-    }
+        if ($PSCmdlet.ParameterSetName -eq 'LiteralPath') {
+            foreach ($lp in $LiteralPath) {
+                $resolved = Resolve-Path -LiteralPath $lp -ErrorAction Stop
+                foreach ($item in $resolved) { $targets.Add($item.ProviderPath) }
+            }
+        } else {
+            foreach ($p in $Path) {
+                $resolved = Resolve-Path -Path $p -ErrorAction Stop
+                foreach ($item in $resolved) { $targets.Add($item.ProviderPath) }
+            }
+        }
 
-    ($raw -join [Environment]::NewLine) | ConvertFrom-Json
+        if ($targets.Count -eq 0) {
+            return
+        }
+
+        if ($null -eq $dstResolved) {
+            if ([string]::IsNullOrWhiteSpace($DestinationPath)) {
+                throw 'DestinationPath cannot be empty.'
+            }
+            if (Test-Path -LiteralPath $DestinationPath) {
+                if (-not (Test-Path -LiteralPath $DestinationPath -PathType Container)) {
+                    throw "DestinationPath '$DestinationPath' already exists and is not a directory."
+                }
+            } else {
+                New-Item -ItemType Directory -Path $DestinationPath -Force -ErrorAction Stop | Out-Null
+            }
+            $dstResolved = (Resolve-Path -LiteralPath $DestinationPath -ErrorAction Stop).ProviderPath
+        }
+
+        foreach ($archivePath in $targets) {
+            $raw = $null
+            $usedStaging = $false
+            $stagingDir = $null
+            $stagingResolved = $null
+
+            if ($Force -and -not $supportsForceFlag) {
+                $usedStaging = $true
+                $stagingDir = Join-Path -Path ([System.IO.Path]::GetTempPath()) -ChildPath ("wt_unpack_" + [System.Guid]::NewGuid().ToString('N'))
+                try {
+                    New-Item -ItemType Directory -Path $stagingDir -Force -ErrorAction Stop | Out-Null
+                    $stagingResolved = (Resolve-Path -LiteralPath $stagingDir -ErrorAction Stop).ProviderPath
+                    $raw = & $wtExe 'unpack' $archivePath $stagingResolved '--json'
+                    if ($LASTEXITCODE -ne 0) {
+                        throw "wt unpack failed (exit $LASTEXITCODE) for '$archivePath'."
+                    }
+                    Get-ChildItem -LiteralPath $stagingResolved -Force | ForEach-Object {
+                        Copy-Item -LiteralPath $_.FullName -Destination $dstResolved -Recurse -Force -ErrorAction Stop
+                    }
+                } finally {
+                    if ($stagingDir -and (Test-Path -LiteralPath $stagingDir)) {
+                        Remove-Item -LiteralPath $stagingDir -Recurse -Force -ErrorAction SilentlyContinue
+                    }
+                }
+            } else {
+                $cliArgs = @('unpack', $archivePath, $dstResolved, '--json')
+                if ($Force -and $supportsForceFlag) {
+                    $cliArgs += '--force'
+                }
+
+                $raw = & $wtExe @cliArgs
+                if ($LASTEXITCODE -ne 0) {
+                    throw "wt unpack failed (exit $LASTEXITCODE) for '$archivePath'."
+                }
+            }
+
+            $result = ($raw -join [Environment]::NewLine) | ConvertFrom-Json
+            if ($usedStaging -and $null -ne $result) {
+                $trimChars = [char[]]@('\', '/')
+                $normStagingRaw = $stagingDir.TrimEnd($trimChars)
+                $normStagingResolved = $stagingResolved.TrimEnd($trimChars)
+                $updatedDest = $false
+                foreach ($prop in @($result.PSObject.Properties)) {
+                    if ($prop.MemberType -eq 'NoteProperty' -and $prop.Value -is [string]) {
+                        $valNorm = $prop.Value
+                        if ($valNorm.StartsWith('\\?\')) { $valNorm = $valNorm.Substring(4) }
+                        $valNorm = $valNorm.TrimEnd($trimChars)
+                        if ($valNorm -ieq $normStagingRaw -or $valNorm -ieq $normStagingResolved) {
+                            $prop.Value = $dstResolved
+                            $updatedDest = $true
+                        }
+                    }
+                }
+                if (-not $updatedDest) {
+                    foreach ($destPropName in @('destination', 'dest', 'dst', 'output', 'output_dir', 'out_dir', 'target', 'target_dir')) {
+                        $destProp = $result.PSObject.Properties[$destPropName]
+                        if ($null -ne $destProp) {
+                            $destProp.Value = $dstResolved
+                            break
+                        }
+                    }
+                }
+            }
+
+            $result
+        }
+    }
 }
 
 function Find-FastFiles {

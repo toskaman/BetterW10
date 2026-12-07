@@ -29,19 +29,23 @@ use windows::Win32::System::Diagnostics::Etw::{
 use windows::Win32::System::Performance::QueryPerformanceFrequency;
 use windows::Win32::System::Power::{
     PowerDeleteScheme, PowerDuplicateScheme, PowerGetActiveScheme, PowerReadACValueIndex,
-    PowerReadFriendlyName, PowerReadSettingAttributes, PowerReadValueMax, PowerSetActiveScheme,
-    PowerWriteACValueIndex, PowerWriteFriendlyName, PowerWriteSettingAttributes,
+    PowerReadDCValueIndex, PowerReadFriendlyName, PowerReadSettingAttributes, PowerReadValueMax,
+    PowerSetActiveScheme, PowerWriteACValueIndex, PowerWriteDCValueIndex, PowerWriteFriendlyName,
+    PowerWriteSettingAttributes,
 };
 use windows::Win32::System::Registry::{
     HKEY, HKEY_LOCAL_MACHINE, KEY_READ, REG_BINARY, REG_DWORD, REG_EXPAND_SZ, REG_SZ,
     REG_VALUE_TYPE, RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW,
 };
 
-/// Friendly name assigned to the cloned AC low-latency power scheme.
+/// Friendly name assigned to the cloned low-latency workstation power scheme.
 pub const CLONED_SCHEME_NAME: &str = "WinTurbo Low-Latency";
 
 /// Default manifest file name for power scheme backup/restore.
 pub const DEFAULT_BACKUP_PATH: &str = "power-backup.json";
+
+/// Default hard disk idle spin-down timeout in seconds (`7200` = 2 hours).
+pub const DEFAULT_DISK_IDLE_SECS: u32 = 7200;
 
 /// `GUID_PROCESSOR_SETTINGS_SUBGROUP` (`54533251-82be-4824-96c1-47b60b740d00`).
 pub const SUB_PROCESSOR: GUID = GUID::from_u128(0x5453_3251_82be_4824_96c1_47b6_0b74_0d00);
@@ -66,12 +70,35 @@ pub const SETTING_AHCI_LPM: GUID = GUID::from_u128(0x0b2d_69d7_a2a1_449c_9680_f9
 pub const SETTING_NVME_IDLE_TIMEOUT: GUID =
     GUID::from_u128(0xd639_518a_e56d_4345_8af2_b9f3_2fb2_6109);
 
+/// Hard Disk Idle Timeout / `DISKIDLE` (`6738e2c4-e8a5-4a42-b16a-e040e769756e`).
+pub const SETTING_DISKIDLE: GUID = GUID::from_u128(0x6738_e2c4_e8a5_4a42_b16a_e040_e769_756e);
+
 /// USB settings subgroup (`2a737441-1930-4402-8d77-b2bebba308a3`).
 pub const SUB_USB: GUID = GUID::from_u128(0x2a73_7441_1930_4402_8d77_b2be_bba3_08a3);
 
 /// USB Selective Suspend Setting (`48e6b7a6-50f5-4782-a5d4-53bb8f07e226`).
 pub const SETTING_USB_SELECTIVE_SUSPEND: GUID =
     GUID::from_u128(0x48e6_b7a6_50f5_4782_a5d4_53bb_8f07_e226);
+
+/// `GUID_SLEEP_SUBGROUP` (`238c9fa8-0aad-41ed-83f4-97be242c8f20`).
+pub const SUB_SLEEP: GUID = GUID::from_u128(0x238c_9fa8_0aad_41ed_83f4_97be_242c_8f20);
+
+/// Sleep After / `STANDBYIDLE` (`29f6c1db-86da-48c5-9fdb-f2b67b1f44da`).
+pub const SETTING_STANDBYIDLE: GUID = GUID::from_u128(0x29f6_c1db_86da_48c5_9fdb_f2b6_7b1f_44da);
+
+/// System Unattended Sleep Timeout / `UNATTENDSLEEP` (`7bc4a2f9-d8fc-4469-b07b-33eb785aaca0`).
+pub const SETTING_UNATTENDSLEEP: GUID =
+    GUID::from_u128(0x7bc4_a2f9_d8fc_4469_b07b_33eb_785a_aca0);
+
+/// Hibernate After / `HIBERNATEIDLE` (`9d7815a6-7ee4-497e-8888-515a05f02364`).
+pub const SETTING_HIBERNATEIDLE: GUID =
+    GUID::from_u128(0x9d78_15a6_7ee4_497e_8888_515a_05f0_2364);
+
+/// Allow Hybrid Sleep / `HYBRIDSLEEP` (`94ac6d29-73ce-41a6-809f-6363ba21b47e`).
+pub const SETTING_HYBRIDSLEEP: GUID = GUID::from_u128(0x94ac_6d29_73ce_41a6_809f_6363_ba21_b47e);
+
+/// Allow Wake Timers / `RTCWAKE` (`bd3b718a-0680-4d9d-8ab2-e1d2b4ac806d`).
+pub const SETTING_RTCWAKE: GUID = GUID::from_u128(0xbd3b_718a_0680_4d9d_8ab2_e1d2_b4ac_806d);
 
 /// ETW `PerfInfo` provider GUID (`ce1dbfb4-137e-4da6-87b0-3f59aa102cbc`).
 const PERFINFO_GUID: GUID = GUID::from_u128(0xce1d_bfb4_137e_4da6_87b0_3f59_aa10_2cbc);
@@ -104,7 +131,13 @@ pub enum PowerError {
     Json(#[from] serde_json::Error),
 }
 
-/// Target AC tuning values applied exclusively to the cloned power scheme.
+const fn default_disk_idle_secs() -> u32 {
+    DEFAULT_DISK_IDLE_SECS
+}
+
+/// Target tuning values applied exclusively to the cloned power scheme
+/// (AC-only for CPU/AHCI/NVMe/USB; AC & DC for workstation sleep and disk spin-down).
+/// `SUB_VIDEO / VIDEOIDLE` is intentionally never modified so display turn-off stays enabled.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct PowerTuningTargets {
     /// `SUB_PROCESSOR / CPMINCORES` (default `100` percent).
@@ -117,6 +150,24 @@ pub struct PowerTuningTargets {
     pub nvme_idle_timeout_ms: u32,
     /// `SUB_USB / USB_SELECTIVE_SUSPEND` (`0` = Disabled on AC).
     pub usb_selective_suspend: u32,
+    /// `SUB_DISK / DISKIDLE` in seconds on AC and DC (default `7200` = 2 hours for HDD spin-down).
+    #[serde(default = "default_disk_idle_secs")]
+    pub disk_idle_secs: u32,
+    /// `SUB_SLEEP / STANDBYIDLE` in seconds on AC and DC (`0` = Never sleep).
+    #[serde(default)]
+    pub standby_idle_secs: u32,
+    /// `SUB_SLEEP / UNATTENDSLEEP` in seconds on AC and DC (`0` = Never unattended sleep).
+    #[serde(default)]
+    pub unattended_sleep_secs: u32,
+    /// `SUB_SLEEP / HIBERNATEIDLE` in seconds on AC and DC (`0` = Never hibernate).
+    #[serde(default)]
+    pub hibernate_idle_secs: u32,
+    /// `SUB_SLEEP / HYBRIDSLEEP` on AC and DC (`0` = Disabled).
+    #[serde(default)]
+    pub hybrid_sleep: u32,
+    /// `SUB_SLEEP / RTCWAKE` on AC and DC (`0` = Disabled).
+    #[serde(default)]
+    pub rtc_wake: u32,
 }
 
 impl Default for PowerTuningTargets {
@@ -127,11 +178,17 @@ impl Default for PowerTuningTargets {
             ahci_lpm: 0,
             nvme_idle_timeout_ms: 3000,
             usb_selective_suspend: 0,
+            disk_idle_secs: DEFAULT_DISK_IDLE_SECS,
+            standby_idle_secs: 0,
+            unattended_sleep_secs: 0,
+            hibernate_idle_secs: 0,
+            hybrid_sleep: 0,
+            rtc_wake: 0,
         }
     }
 }
 
-/// Snapshot of a single AC power setting.
+/// Snapshot of a single audited power setting.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PowerSettingAudit {
     /// Human-readable setting label.
@@ -144,6 +201,12 @@ pub struct PowerSettingAudit {
     pub current_ac_value: Option<u32>,
     /// Target AC value in cloned scheme (`None` for read-only guardrails like `IDLEDISABLE`).
     pub target_ac_value: Option<u32>,
+    /// Current DC value (`None` for AC-only settings or if unsupported on this platform/scheme).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_dc_value: Option<u32>,
+    /// Target DC value in cloned scheme (`None` for AC-only settings or read-only guardrails).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_dc_value: Option<u32>,
     /// Whether the setting is intentionally left untouched.
     pub read_only_guardrail: bool,
 }
@@ -157,7 +220,10 @@ pub struct PowerAuditReport {
     pub active_scheme_name: String,
     /// True if `IDLEDISABLE` is 0 or unset (C-states enabled for Turbo Boost).
     pub c_states_preserved: bool,
-    /// Audited AC settings.
+    /// True if all sleep, unattended-sleep, hibernate, hybrid-sleep, and wake-timer settings are disabled (`0`) on both AC and DC.
+    #[serde(default)]
+    pub sleep_disabled: bool,
+    /// Audited power settings (C-state guardrail, AC low-latency settings, and AC/DC sleep & disk idle).
     pub settings: Vec<PowerSettingAudit>,
 }
 
@@ -178,11 +244,11 @@ pub struct PowerBackupManifest {
     pub cloned_scheme_name: String,
     /// Whether changes were actually applied (`false` for dry-run).
     pub applied: bool,
-    /// Individual AC setting writes planned or executed.
+    /// Individual setting writes planned or executed.
     pub planned_changes: Vec<PlannedPowerChange>,
 }
 
-/// One AC power setting write recorded in the backup manifest.
+/// One power setting write (AC-only or AC/DC) recorded in the backup manifest.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PlannedPowerChange {
     /// Setting display name.
@@ -195,6 +261,12 @@ pub struct PlannedPowerChange {
     pub original_ac_value: Option<u32>,
     /// Target AC value written to cloned scheme.
     pub target_ac_value: u32,
+    /// Original DC value before cloning (`Some` when setting is tuned on both AC and DC).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_dc_value: Option<u32>,
+    /// Target DC value written to cloned scheme (`Some` when setting is tuned on both AC and DC).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_dc_value: Option<u32>,
     /// Result status (`"dry-run"`, `"applied"`, or `"skipped: ..."`).
     pub status: String,
 }
@@ -493,6 +565,254 @@ pub fn read_ac_value_index(
     }
 }
 
+/// Reads a DC power setting index, returning `Ok(None)` if the setting is not present
+/// on this hardware/scheme.
+///
+/// # Errors
+/// Returns [`PowerError::Win32`] for unexpected Win32 errors.
+pub fn read_dc_value_index(
+    scheme_guid: &GUID,
+    subgroup_guid: &GUID,
+    setting_guid: &GUID,
+) -> Result<Option<u32>, PowerError> {
+    let mut value: u32 = 0;
+    // SAFETY: All GUID pointers refer to valid local/static `GUID` values and `value` is
+    // a valid writable `u32`.
+    let status = WIN32_ERROR(unsafe {
+        PowerReadDCValueIndex(
+            HKEY::default(),
+            Some(scheme_guid),
+            Some(subgroup_guid),
+            Some(setting_guid),
+            &mut value,
+        )
+    });
+    if status == ERROR_SUCCESS {
+        Ok(Some(value))
+    } else if status == ERROR_FILE_NOT_FOUND {
+        Ok(None)
+    } else {
+        Err(PowerError::Win32 {
+            operation: "PowerReadDCValueIndex",
+            code: status.0,
+        })
+    }
+}
+
+const POWER_SETTING_ATTRIB_HIDE: u32 = 1;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PowerScope {
+    AcOnly,
+    AcAndDc,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TunableSettingSpec {
+    name: &'static str,
+    subgroup: GUID,
+    setting: GUID,
+    target: u32,
+    scope: PowerScope,
+}
+
+fn tunable_setting_specs(targets: PowerTuningTargets) -> [TunableSettingSpec; 11] {
+    [
+        TunableSettingSpec {
+            name: "Processor Core Parking Min Cores (CPMINCORES)",
+            subgroup: SUB_PROCESSOR,
+            setting: SETTING_CPMINCORES,
+            target: targets.cp_min_cores,
+            scope: PowerScope::AcOnly,
+        },
+        TunableSettingSpec {
+            name: "Processor Energy Performance Preference (PERFEPP)",
+            subgroup: SUB_PROCESSOR,
+            setting: SETTING_PERFEPP,
+            target: targets.perf_epp,
+            scope: PowerScope::AcOnly,
+        },
+        TunableSettingSpec {
+            name: "AHCI Link Power Management (HIPM/DIPM)",
+            subgroup: SUB_DISK,
+            setting: SETTING_AHCI_LPM,
+            target: targets.ahci_lpm,
+            scope: PowerScope::AcOnly,
+        },
+        TunableSettingSpec {
+            name: "Primary NVMe Idle Timeout (ms)",
+            subgroup: SUB_DISK,
+            setting: SETTING_NVME_IDLE_TIMEOUT,
+            target: targets.nvme_idle_timeout_ms,
+            scope: PowerScope::AcOnly,
+        },
+        TunableSettingSpec {
+            name: "Hard Disk Idle Timeout (DISKIDLE, s)",
+            subgroup: SUB_DISK,
+            setting: SETTING_DISKIDLE,
+            target: targets.disk_idle_secs,
+            scope: PowerScope::AcAndDc,
+        },
+        TunableSettingSpec {
+            name: "USB Selective Suspend (AC)",
+            subgroup: SUB_USB,
+            setting: SETTING_USB_SELECTIVE_SUSPEND,
+            target: targets.usb_selective_suspend,
+            scope: PowerScope::AcOnly,
+        },
+        TunableSettingSpec {
+            name: "Sleep After (STANDBYIDLE, s)",
+            subgroup: SUB_SLEEP,
+            setting: SETTING_STANDBYIDLE,
+            target: targets.standby_idle_secs,
+            scope: PowerScope::AcAndDc,
+        },
+        TunableSettingSpec {
+            name: "System Unattended Sleep Timeout (UNATTENDSLEEP, s)",
+            subgroup: SUB_SLEEP,
+            setting: SETTING_UNATTENDSLEEP,
+            target: targets.unattended_sleep_secs,
+            scope: PowerScope::AcAndDc,
+        },
+        TunableSettingSpec {
+            name: "Hibernate After (HIBERNATEIDLE, s)",
+            subgroup: SUB_SLEEP,
+            setting: SETTING_HIBERNATEIDLE,
+            target: targets.hibernate_idle_secs,
+            scope: PowerScope::AcAndDc,
+        },
+        TunableSettingSpec {
+            name: "Allow Hybrid Sleep (HYBRIDSLEEP)",
+            subgroup: SUB_SLEEP,
+            setting: SETTING_HYBRIDSLEEP,
+            target: targets.hybrid_sleep,
+            scope: PowerScope::AcAndDc,
+        },
+        TunableSettingSpec {
+            name: "Allow Wake Timers (RTCWAKE)",
+            subgroup: SUB_SLEEP,
+            setting: SETTING_RTCWAKE,
+            target: targets.rtc_wake,
+            scope: PowerScope::AcAndDc,
+        },
+    ]
+}
+
+fn clear_setting_hide_attribute(sub: &GUID, setting: &GUID) {
+    // SAFETY: `sub` and `setting` are valid references.
+    let attrs = unsafe { PowerReadSettingAttributes(Some(sub), Some(setting)) };
+    if (attrs & POWER_SETTING_ATTRIB_HIDE) != 0 {
+        // SAFETY: Clearing ATTRIB_HIDE (bit 0) only makes the setting visible/writable.
+        let _ = unsafe {
+            PowerWriteSettingAttributes(
+                Some(sub),
+                Some(setting),
+                attrs & !POWER_SETTING_ATTRIB_HIDE,
+            )
+        };
+    }
+}
+
+fn write_ac_with_unhide_fallback(
+    scheme_guid: &GUID,
+    sub: &GUID,
+    setting: &GUID,
+    target: u32,
+) -> Result<WIN32_ERROR, PowerError> {
+    // SAFETY: All GUID pointers are valid stack/static references.
+    let mut write_status = unsafe {
+        PowerWriteACValueIndex(
+            HKEY::default(),
+            scheme_guid,
+            Some(sub),
+            Some(setting),
+            target,
+        )
+    };
+    if write_status == ERROR_SUCCESS
+        && read_ac_value_index(scheme_guid, sub, setting)? != Some(target)
+    {
+        clear_setting_hide_attribute(sub, setting);
+        // SAFETY: Retry write after clearing ATTRIB_HIDE.
+        write_status = unsafe {
+            PowerWriteACValueIndex(
+                HKEY::default(),
+                scheme_guid,
+                Some(sub),
+                Some(setting),
+                target,
+            )
+        };
+    }
+    Ok(write_status)
+}
+
+fn write_dc_with_unhide_fallback(
+    scheme_guid: &GUID,
+    sub: &GUID,
+    setting: &GUID,
+    target: u32,
+) -> Result<WIN32_ERROR, PowerError> {
+    // SAFETY: All GUID pointers are valid stack/static references.
+    let mut write_status = WIN32_ERROR(unsafe {
+        PowerWriteDCValueIndex(
+            HKEY::default(),
+            scheme_guid,
+            Some(sub),
+            Some(setting),
+            target,
+        )
+    });
+    if write_status == ERROR_SUCCESS
+        && read_dc_value_index(scheme_guid, sub, setting)? != Some(target)
+    {
+        clear_setting_hide_attribute(sub, setting);
+        // SAFETY: Retry write after clearing ATTRIB_HIDE.
+        write_status = WIN32_ERROR(unsafe {
+            PowerWriteDCValueIndex(
+                HKEY::default(),
+                scheme_guid,
+                Some(sub),
+                Some(setting),
+                target,
+            )
+        });
+    }
+    Ok(write_status)
+}
+
+fn verify_entry_status(
+    scheme_guid: &GUID,
+    spec: &TunableSettingSpec,
+    entry: &PlannedPowerChange,
+) -> Result<String, PowerError> {
+    let actual_ac = read_ac_value_index(scheme_guid, &spec.subgroup, &spec.setting)?;
+    match spec.scope {
+        PowerScope::AcOnly => {
+            if actual_ac == Some(entry.target_ac_value) {
+                Ok("applied".to_string())
+            } else {
+                Ok(format!(
+                    "mismatch (readback={actual_ac:?}, target={})",
+                    entry.target_ac_value
+                ))
+            }
+        }
+        PowerScope::AcAndDc => {
+            let target_dc = entry.target_dc_value.unwrap_or(entry.target_ac_value);
+            let actual_dc = read_dc_value_index(scheme_guid, &spec.subgroup, &spec.setting)?;
+            if actual_ac == Some(entry.target_ac_value) && actual_dc == Some(target_dc) {
+                Ok("applied".to_string())
+            } else {
+                Ok(format!(
+                    "mismatch (ac_readback={actual_ac:?}, dc_readback={actual_dc:?}, target={})",
+                    entry.target_ac_value
+                ))
+            }
+        }
+    }
+}
+
 /// Performs a read-only audit of the currently active power scheme without mutating OS state.
 ///
 /// # Errors
@@ -504,61 +824,43 @@ pub fn audit_active_power_scheme(targets: PowerTuningTargets) -> Result<PowerAud
     let idle_disable = read_ac_value_index(&active_guid, &SUB_PROCESSOR, &SETTING_IDLEDISABLE)?;
     let c_states_preserved = idle_disable.unwrap_or(0) == 0;
 
-    let specs: [(&str, GUID, GUID, Option<u32>, bool); 6] = [
-        (
-            "Processor Idle Disable (C-States Guardrail)",
-            SUB_PROCESSOR,
-            SETTING_IDLEDISABLE,
-            None,
-            true,
-        ),
-        (
-            "Processor Core Parking Min Cores (CPMINCORES)",
-            SUB_PROCESSOR,
-            SETTING_CPMINCORES,
-            Some(targets.cp_min_cores),
-            false,
-        ),
-        (
-            "Processor Energy Performance Preference (PERFEPP)",
-            SUB_PROCESSOR,
-            SETTING_PERFEPP,
-            Some(targets.perf_epp),
-            false,
-        ),
-        (
-            "AHCI Link Power Management (HIPM/DIPM)",
-            SUB_DISK,
-            SETTING_AHCI_LPM,
-            Some(targets.ahci_lpm),
-            false,
-        ),
-        (
-            "Primary NVMe Idle Timeout (ms)",
-            SUB_DISK,
-            SETTING_NVME_IDLE_TIMEOUT,
-            Some(targets.nvme_idle_timeout_ms),
-            false,
-        ),
-        (
-            "USB Selective Suspend (AC)",
-            SUB_USB,
-            SETTING_USB_SELECTIVE_SUSPEND,
-            Some(targets.usb_selective_suspend),
-            false,
-        ),
-    ];
+    let tunable_specs = tunable_setting_specs(targets);
+    let mut settings = Vec::with_capacity(tunable_specs.len() + 1);
+    settings.push(PowerSettingAudit {
+        name: "Processor Idle Disable (C-States Guardrail)".to_string(),
+        subgroup_guid: format_guid(&SUB_PROCESSOR),
+        setting_guid: format_guid(&SETTING_IDLEDISABLE),
+        current_ac_value: idle_disable,
+        target_ac_value: None,
+        current_dc_value: None,
+        target_dc_value: None,
+        read_only_guardrail: true,
+    });
 
-    let mut settings = Vec::with_capacity(specs.len());
-    for (name, sub, setting, target, read_only) in specs {
-        let current = read_ac_value_index(&active_guid, &sub, &setting)?;
+    let mut sleep_disabled = true;
+    for spec in tunable_specs {
+        let current_ac = read_ac_value_index(&active_guid, &spec.subgroup, &spec.setting)?;
+        let (current_dc, target_dc) = match spec.scope {
+            PowerScope::AcOnly => (None, None),
+            PowerScope::AcAndDc => (
+                read_dc_value_index(&active_guid, &spec.subgroup, &spec.setting)?,
+                Some(spec.target),
+            ),
+        };
+        if spec.subgroup == SUB_SLEEP
+            && (current_ac.unwrap_or(0) != 0 || current_dc.unwrap_or(0) != 0)
+        {
+            sleep_disabled = false;
+        }
         settings.push(PowerSettingAudit {
-            name: name.to_string(),
-            subgroup_guid: format_guid(&sub),
-            setting_guid: format_guid(&setting),
-            current_ac_value: current,
-            target_ac_value: target,
-            read_only_guardrail: read_only,
+            name: spec.name.to_string(),
+            subgroup_guid: format_guid(&spec.subgroup),
+            setting_guid: format_guid(&spec.setting),
+            current_ac_value: current_ac,
+            target_ac_value: Some(spec.target),
+            current_dc_value: current_dc,
+            target_dc_value: target_dc,
+            read_only_guardrail: false,
         });
     }
 
@@ -566,13 +868,15 @@ pub fn audit_active_power_scheme(targets: PowerTuningTargets) -> Result<PowerAud
         active_scheme_guid: format_guid(&active_guid),
         active_scheme_name: active_name,
         c_states_preserved,
+        sleep_disabled,
         settings,
     })
 }
 
-/// Duplicates the active power scheme into `"WinTurbo Low-Latency"`, applies AC-only
-/// low-latency settings (leaving `IDLEDISABLE` untouched), writes the JSON manifest,
-/// and activates the cloned scheme.
+/// Duplicates the active power scheme into `"WinTurbo Low-Latency"`, applies AC
+/// low-latency settings plus AC/DC workstation availability settings (never sleep,
+/// 2h HDD spin-down; leaving `IDLEDISABLE` and `SUB_VIDEO / VIDEOIDLE` untouched),
+/// writes the JSON manifest, and activates the cloned scheme.
 ///
 /// When `dry_run` is `true`, no OS power scheme is created or modified; only the preview
 /// manifest is returned (and optionally written if `write_dry_run_manifest` is needed).
@@ -586,50 +890,27 @@ pub fn apply_cloned_power_scheme(
 ) -> Result<PowerBackupManifest, PowerError> {
     let original_guid = get_active_scheme_guid()?;
     let original_name = read_scheme_friendly_name(&original_guid)?;
-
-    let tunable_specs: [(&str, GUID, GUID, u32); 5] = [
-        (
-            "Processor Core Parking Min Cores (CPMINCORES)",
-            SUB_PROCESSOR,
-            SETTING_CPMINCORES,
-            targets.cp_min_cores,
-        ),
-        (
-            "Processor Energy Performance Preference (PERFEPP)",
-            SUB_PROCESSOR,
-            SETTING_PERFEPP,
-            targets.perf_epp,
-        ),
-        (
-            "AHCI Link Power Management (HIPM/DIPM)",
-            SUB_DISK,
-            SETTING_AHCI_LPM,
-            targets.ahci_lpm,
-        ),
-        (
-            "Primary NVMe Idle Timeout (ms)",
-            SUB_DISK,
-            SETTING_NVME_IDLE_TIMEOUT,
-            targets.nvme_idle_timeout_ms,
-        ),
-        (
-            "USB Selective Suspend (AC)",
-            SUB_USB,
-            SETTING_USB_SELECTIVE_SUSPEND,
-            targets.usb_selective_suspend,
-        ),
-    ];
+    let tunable_specs = tunable_setting_specs(targets);
 
     if dry_run {
         let mut planned = Vec::with_capacity(tunable_specs.len());
-        for (name, sub, setting, target) in tunable_specs {
-            let current = read_ac_value_index(&original_guid, &sub, &setting)?;
+        for spec in tunable_specs {
+            let current_ac = read_ac_value_index(&original_guid, &spec.subgroup, &spec.setting)?;
+            let (original_dc, target_dc) = match spec.scope {
+                PowerScope::AcOnly => (None, None),
+                PowerScope::AcAndDc => (
+                    read_dc_value_index(&original_guid, &spec.subgroup, &spec.setting)?,
+                    Some(spec.target),
+                ),
+            };
             planned.push(PlannedPowerChange {
-                name: name.to_string(),
-                subgroup_guid: format_guid(&sub),
-                setting_guid: format_guid(&setting),
-                original_ac_value: current,
-                target_ac_value: target,
+                name: spec.name.to_string(),
+                subgroup_guid: format_guid(&spec.subgroup),
+                setting_guid: format_guid(&spec.setting),
+                original_ac_value: current_ac,
+                target_ac_value: spec.target,
+                original_dc_value: original_dc,
+                target_dc_value: target_dc,
                 status: "dry-run".to_string(),
             });
         }
@@ -674,8 +955,6 @@ pub fn apply_cloned_power_scheme(
         return Err(err);
     }
 
-    const POWER_SETTING_ATTRIB_HIDE: u32 = 1;
-
     // 3. Write restore manifest BEFORE mutating/activating so recovery info is always safe on disk.
     let mut manifest = PowerBackupManifest {
         schema_version: 1,
@@ -689,20 +968,27 @@ pub fn apply_cloned_power_scheme(
     };
     fs::write(backup_path, serde_json::to_string_pretty(&manifest)?)?;
 
-    // 4. Apply AC-only tuning values to the cloned scheme (never touching IDLEDISABLE).
+    // 4. Apply AC low-latency and AC/DC workstation availability values to the cloned scheme
+    // (never touching IDLEDISABLE or SUB_VIDEO / VIDEOIDLE).
     let mut applied_changes = Vec::with_capacity(tunable_specs.len());
-    for (name, sub, setting, target) in tunable_specs {
-        let orig_val = read_ac_value_index(&original_guid, &sub, &setting)?;
+    for spec in tunable_specs {
+        let orig_ac = read_ac_value_index(&original_guid, &spec.subgroup, &spec.setting)?;
+        let orig_dc = match spec.scope {
+            PowerScope::AcOnly => None,
+            PowerScope::AcAndDc => {
+                read_dc_value_index(&original_guid, &spec.subgroup, &spec.setting)?
+            }
+        };
 
         // Clamp against OS-defined ValueMax if the setting exposes an upper range bound.
-        let mut effective_target = target;
+        let mut effective_target = spec.target;
         let mut value_max: u32 = 0;
-        // SAFETY: `sub`, `setting`, and `value_max` are valid stack references.
+        // SAFETY: `spec.subgroup`, `spec.setting`, and `value_max` are valid stack references.
         let max_status = unsafe {
             PowerReadValueMax(
                 HKEY::default(),
-                Some(&sub),
-                Some(&setting),
+                Some(&spec.subgroup),
+                Some(&spec.setting),
                 &mut value_max,
             )
         };
@@ -710,126 +996,110 @@ pub fn apply_cloned_power_scheme(
             effective_target = value_max;
         }
 
-        // SAFETY: All GUID pointers are valid stack/static references.
-        let mut write_status = unsafe {
-            PowerWriteACValueIndex(
-                HKEY::default(),
-                &cloned_guid,
-                Some(&sub),
-                Some(&setting),
-                effective_target,
-            )
-        };
-
-        // Fallback: if write succeeded but read-back diverges (e.g. ATTRIB_HIDE on NVMe Idle Timeout),
-        // clear ATTRIB_HIDE and retry the write.
-        if write_status == ERROR_SUCCESS
-            && read_ac_value_index(&cloned_guid, &sub, &setting)? != Some(effective_target)
-        {
-            // SAFETY: `sub` and `setting` are valid stack references.
-            let attrs = unsafe { PowerReadSettingAttributes(Some(&sub), Some(&setting)) };
-            if (attrs & POWER_SETTING_ATTRIB_HIDE) != 0 {
-                // SAFETY: Clearing ATTRIB_HIDE (bit 0) only makes the setting visible/writable.
-                let _ = unsafe {
-                    PowerWriteSettingAttributes(
-                        Some(&sub),
-                        Some(&setting),
-                        attrs & !POWER_SETTING_ATTRIB_HIDE,
-                    )
-                };
-            }
-            // SAFETY: Retry write after clearing ATTRIB_HIDE.
-            write_status = unsafe {
-                PowerWriteACValueIndex(
-                    HKEY::default(),
+        let ac_status = write_ac_with_unhide_fallback(
+            &cloned_guid,
+            &spec.subgroup,
+            &spec.setting,
+            effective_target,
+        )?;
+        let (dc_status, target_dc) = match spec.scope {
+            PowerScope::AcOnly => (ERROR_SUCCESS, None),
+            PowerScope::AcAndDc => (
+                write_dc_with_unhide_fallback(
                     &cloned_guid,
-                    Some(&sub),
-                    Some(&setting),
+                    &spec.subgroup,
+                    &spec.setting,
                     effective_target,
-                )
-            };
-        }
-
-        let status_label = if write_status == ERROR_SUCCESS {
-            "pending-verify".to_string()
-        } else {
-            format!("skipped (Win32 error {})", write_status.0)
+                )?,
+                Some(effective_target),
+            ),
         };
+
+        let status_label = if ac_status == ERROR_SUCCESS && dc_status == ERROR_SUCCESS {
+            "pending-verify".to_string()
+        } else if spec.scope == PowerScope::AcOnly {
+            format!("skipped (Win32 error {})", ac_status.0)
+        } else if ac_status != ERROR_SUCCESS && dc_status != ERROR_SUCCESS {
+            format!(
+                "skipped (AC Win32 error {}, DC Win32 error {})",
+                ac_status.0, dc_status.0
+            )
+        } else if ac_status != ERROR_SUCCESS {
+            format!("skipped (AC Win32 error {})", ac_status.0)
+        } else {
+            format!("skipped (DC Win32 error {})", dc_status.0)
+        };
+
         applied_changes.push(PlannedPowerChange {
-            name: name.to_string(),
-            subgroup_guid: format_guid(&sub),
-            setting_guid: format_guid(&setting),
-            original_ac_value: orig_val,
+            name: spec.name.to_string(),
+            subgroup_guid: format_guid(&spec.subgroup),
+            setting_guid: format_guid(&spec.setting),
+            original_ac_value: orig_ac,
             target_ac_value: effective_target,
+            original_dc_value: orig_dc,
+            target_dc_value: target_dc,
             status: status_label,
         });
     }
 
-    // 5. Activate the cloned scheme so PowerWriteACValueIndex changes are committed by umpo.
+    // 5. Activate the cloned scheme so AC/DC value writes are committed by umpo.
     // SAFETY: `cloned_guid` is a valid, freshly configured power scheme GUID.
     let act_status = unsafe { PowerSetActiveScheme(HKEY::default(), Some(&cloned_guid)) };
     check_win32("PowerSetActiveScheme", act_status)?;
 
     // 6. Post-activation read-back verification (with fallback unhide+rewrite if umpo reverted a hidden setting).
     let mut needs_reactivate = false;
-    for (entry, (_, sub, setting, _)) in applied_changes.iter_mut().zip(tunable_specs.iter()) {
+    for (entry, spec) in applied_changes.iter_mut().zip(tunable_specs.iter()) {
         if entry.status != "pending-verify" {
             continue;
         }
-        let mut actual = read_ac_value_index(&cloned_guid, sub, setting)?;
-        if actual != Some(entry.target_ac_value) {
-            // SAFETY: `sub` and `setting` are valid references from `tunable_specs`.
-            let attrs = unsafe { PowerReadSettingAttributes(Some(sub), Some(setting)) };
-            if (attrs & POWER_SETTING_ATTRIB_HIDE) != 0 {
-                // SAFETY: Clearing ATTRIB_HIDE (bit 0) allows umpo to persist the ACSettingIndex.
-                let _ = unsafe {
-                    PowerWriteSettingAttributes(
-                        Some(sub),
-                        Some(setting),
-                        attrs & !POWER_SETTING_ATTRIB_HIDE,
-                    )
-                };
-            }
+        let actual_ac = read_ac_value_index(&cloned_guid, &spec.subgroup, &spec.setting)?;
+        if actual_ac != Some(entry.target_ac_value) {
+            clear_setting_hide_attribute(&spec.subgroup, &spec.setting);
             // SAFETY: Re-apply AC value against the active cloned scheme.
             let retry_status = unsafe {
                 PowerWriteACValueIndex(
                     HKEY::default(),
                     &cloned_guid,
-                    Some(sub),
-                    Some(setting),
+                    Some(&spec.subgroup),
+                    Some(&spec.setting),
                     entry.target_ac_value,
                 )
             };
             if retry_status == ERROR_SUCCESS {
                 needs_reactivate = true;
-                actual = read_ac_value_index(&cloned_guid, sub, setting)?;
             }
         }
-        entry.status = if actual == Some(entry.target_ac_value) {
-            "applied".to_string()
-        } else {
-            format!(
-                "mismatch (readback={actual:?}, target={})",
-                entry.target_ac_value
-            )
-        };
+        if spec.scope == PowerScope::AcAndDc {
+            let target_dc = entry.target_dc_value.unwrap_or(entry.target_ac_value);
+            let actual_dc = read_dc_value_index(&cloned_guid, &spec.subgroup, &spec.setting)?;
+            if actual_dc != Some(target_dc) {
+                clear_setting_hide_attribute(&spec.subgroup, &spec.setting);
+                // SAFETY: Re-apply DC value against the active cloned scheme.
+                let retry_status = WIN32_ERROR(unsafe {
+                    PowerWriteDCValueIndex(
+                        HKEY::default(),
+                        &cloned_guid,
+                        Some(&spec.subgroup),
+                        Some(&spec.setting),
+                        target_dc,
+                    )
+                });
+                if retry_status == ERROR_SUCCESS {
+                    needs_reactivate = true;
+                }
+            }
+        }
+        entry.status = verify_entry_status(&cloned_guid, spec, entry)?;
     }
 
     if needs_reactivate {
         // SAFETY: Re-commit active scheme after any post-activation fallback write.
         let react_status = unsafe { PowerSetActiveScheme(HKEY::default(), Some(&cloned_guid)) };
         check_win32("PowerSetActiveScheme", react_status)?;
-        for (entry, (_, sub, setting, _)) in applied_changes.iter_mut().zip(tunable_specs.iter()) {
+        for (entry, spec) in applied_changes.iter_mut().zip(tunable_specs.iter()) {
             if entry.status == "applied" || entry.status.starts_with("mismatch") {
-                let actual = read_ac_value_index(&cloned_guid, sub, setting)?;
-                entry.status = if actual == Some(entry.target_ac_value) {
-                    "applied".to_string()
-                } else {
-                    format!(
-                        "mismatch (readback={actual:?}, target={})",
-                        entry.target_ac_value
-                    )
-                };
+                entry.status = verify_entry_status(&cloned_guid, spec, entry)?;
             }
         }
     }
@@ -1512,15 +1782,186 @@ mod tests {
     }
 
     #[test]
+    fn workstation_availability_guid_constants_match_windows_specs() {
+        assert_eq!(
+            format_guid(&SUB_SLEEP),
+            "238c9fa8-0aad-41ed-83f4-97be242c8f20"
+        );
+        assert_eq!(
+            format_guid(&SETTING_STANDBYIDLE),
+            "29f6c1db-86da-48c5-9fdb-f2b67b1f44da"
+        );
+        assert_eq!(
+            format_guid(&SETTING_UNATTENDSLEEP),
+            "7bc4a2f9-d8fc-4469-b07b-33eb785aaca0"
+        );
+        assert_eq!(
+            format_guid(&SETTING_HIBERNATEIDLE),
+            "9d7815a6-7ee4-497e-8888-515a05f02364"
+        );
+        assert_eq!(
+            format_guid(&SETTING_HYBRIDSLEEP),
+            "94ac6d29-73ce-41a6-809f-6363ba21b47e"
+        );
+        assert_eq!(
+            format_guid(&SETTING_RTCWAKE),
+            "bd3b718a-0680-4d9d-8ab2-e1d2b4ac806d"
+        );
+        assert_eq!(
+            format_guid(&SUB_DISK),
+            "0012ee47-9041-4b5d-9b77-535fba8b1442"
+        );
+        assert_eq!(
+            format_guid(&SETTING_DISKIDLE),
+            "6738e2c4-e8a5-4a42-b16a-e040e769756e"
+        );
+    }
+
+    #[test]
+    fn default_targets_enforce_workstation_availability_and_preserve_video_and_cstates() {
+        let targets = PowerTuningTargets::default();
+        assert_eq!(targets.cp_min_cores, 100);
+        assert_eq!(targets.perf_epp, 0);
+        assert_eq!(targets.ahci_lpm, 0);
+        assert_eq!(targets.nvme_idle_timeout_ms, 3000);
+        assert_eq!(targets.usb_selective_suspend, 0);
+        assert_eq!(targets.disk_idle_secs, 7200);
+        assert_eq!(targets.standby_idle_secs, 0);
+        assert_eq!(targets.unattended_sleep_secs, 0);
+        assert_eq!(targets.hibernate_idle_secs, 0);
+        assert_eq!(targets.hybrid_sleep, 0);
+        assert_eq!(targets.rtc_wake, 0);
+
+        let specs = tunable_setting_specs(targets);
+        assert_eq!(specs.len(), 11);
+
+        let sub_video = GUID::from_u128(0x7516_b95f_f776_4464_8c53_0616_7f40_cc99);
+        let setting_videoidle = GUID::from_u128(0x3c0b_c021_c8a8_4e07_a973_6b14_cbcb_2b7e);
+        for spec in &specs {
+            assert_ne!(
+                spec.setting, SETTING_IDLEDISABLE,
+                "IDLEDISABLE must never be mutated"
+            );
+            assert_ne!(
+                spec.subgroup, sub_video,
+                "SUB_VIDEO must remain untouched so display turn-off stays enabled"
+            );
+            assert_ne!(
+                spec.setting, setting_videoidle,
+                "VIDEOIDLE must remain untouched so display turn-off stays enabled"
+            );
+        }
+
+        let sleep_specs: Vec<_> = specs.iter().filter(|s| s.subgroup == SUB_SLEEP).collect();
+        assert_eq!(sleep_specs.len(), 5);
+        for spec in sleep_specs {
+            assert_eq!(spec.target, 0);
+            assert_eq!(spec.scope, PowerScope::AcAndDc);
+        }
+
+        let disk_idle = specs
+            .iter()
+            .find(|s| s.subgroup == SUB_DISK && s.setting == SETTING_DISKIDLE)
+            .expect("DISKIDLE spec must be present");
+        assert_eq!(disk_idle.target, 7200);
+        assert_eq!(disk_idle.scope, PowerScope::AcAndDc);
+    }
+
+    #[test]
+    fn legacy_json_deserialization_remains_backward_compatible() {
+        let legacy_targets = r#"{
+            "cp_min_cores": 100,
+            "perf_epp": 10,
+            "ahci_lpm": 0,
+            "nvme_idle_timeout_ms": 3000,
+            "usb_selective_suspend": 0
+        }"#;
+        let parsed_targets: PowerTuningTargets =
+            serde_json::from_str(legacy_targets).expect("deserialize legacy PowerTuningTargets");
+        assert_eq!(parsed_targets.perf_epp, 10);
+        assert_eq!(parsed_targets.disk_idle_secs, 7200);
+        assert_eq!(parsed_targets.standby_idle_secs, 0);
+        assert_eq!(parsed_targets.unattended_sleep_secs, 0);
+        assert_eq!(parsed_targets.hibernate_idle_secs, 0);
+        assert_eq!(parsed_targets.hybrid_sleep, 0);
+        assert_eq!(parsed_targets.rtc_wake, 0);
+
+        let legacy_manifest = r#"{
+            "schema_version": 1,
+            "created_unix_secs": 1700000000,
+            "original_scheme_guid": "381b4222-f694-41f0-9685-ff5bb260df2e",
+            "original_scheme_name": "Balanced",
+            "cloned_scheme_guid": null,
+            "cloned_scheme_name": "WinTurbo Low-Latency",
+            "applied": false,
+            "planned_changes": [
+                {
+                    "name": "Processor Core Parking Min Cores (CPMINCORES)",
+                    "subgroup_guid": "54533251-82be-4824-96c1-47b60b740d00",
+                    "setting_guid": "0cc5b647-c1df-4637-891a-dec35c318583",
+                    "original_ac_value": 50,
+                    "target_ac_value": 100,
+                    "status": "dry-run"
+                }
+            ]
+        }"#;
+        let parsed_manifest: PowerBackupManifest =
+            serde_json::from_str(legacy_manifest).expect("deserialize legacy PowerBackupManifest");
+        assert_eq!(parsed_manifest.planned_changes.len(), 1);
+        assert_eq!(parsed_manifest.planned_changes[0].original_dc_value, None);
+        assert_eq!(parsed_manifest.planned_changes[0].target_dc_value, None);
+
+        let legacy_audit = r#"{
+            "active_scheme_guid": "381b4222-f694-41f0-9685-ff5bb260df2e",
+            "active_scheme_name": "Balanced",
+            "c_states_preserved": true,
+            "settings": [
+                {
+                    "name": "Processor Idle Disable (C-States Guardrail)",
+                    "subgroup_guid": "54533251-82be-4824-96c1-47b60b740d00",
+                    "setting_guid": "5d76a2ca-e8c0-402f-a133-2158492d58ad",
+                    "current_ac_value": 0,
+                    "target_ac_value": null,
+                    "read_only_guardrail": true
+                }
+            ]
+        }"#;
+        let parsed_audit: PowerAuditReport =
+            serde_json::from_str(legacy_audit).expect("deserialize legacy PowerAuditReport");
+        assert!(parsed_audit.c_states_preserved);
+        assert!(!parsed_audit.sleep_disabled);
+        assert_eq!(parsed_audit.settings[0].current_dc_value, None);
+        assert_eq!(parsed_audit.settings[0].target_dc_value, None);
+    }
+
+    #[test]
     fn live_power_audit_read_only_smoke() {
         let report = audit_active_power_scheme(PowerTuningTargets::default())
             .expect("reading active Windows power scheme should succeed");
         assert!(!report.active_scheme_guid.is_empty());
-        assert_eq!(report.settings.len(), 6);
+        assert_eq!(report.settings.len(), 12);
         assert!(
             report.settings[0].read_only_guardrail,
             "IDLEDISABLE must always remain a read-only guardrail"
         );
+        let disk_idle = report
+            .settings
+            .iter()
+            .find(|s| s.setting_guid == format_guid(&SETTING_DISKIDLE))
+            .expect("DISKIDLE must be present in audit report");
+        assert_eq!(disk_idle.target_ac_value, Some(7200));
+        assert_eq!(disk_idle.target_dc_value, Some(7200));
+
+        let sleep_count = report
+            .settings
+            .iter()
+            .filter(|s| s.subgroup_guid == format_guid(&SUB_SLEEP))
+            .inspect(|s| {
+                assert_eq!(s.target_ac_value, Some(0));
+                assert_eq!(s.target_dc_value, Some(0));
+            })
+            .count();
+        assert_eq!(sleep_count, 5);
     }
 
     #[test]
@@ -1536,7 +1977,22 @@ mod tests {
         assert!(!manifest.applied);
         assert!(manifest.cloned_scheme_guid.is_none());
         assert_eq!(manifest.cloned_scheme_name, CLONED_SCHEME_NAME);
-        assert_eq!(manifest.planned_changes.len(), 5);
+        assert_eq!(manifest.planned_changes.len(), 11);
+
+        let ac_dc_count = manifest
+            .planned_changes
+            .iter()
+            .filter(|c| c.target_dc_value.is_some())
+            .count();
+        assert_eq!(ac_dc_count, 6, "5 SUB_SLEEP + 1 DISKIDLE settings target AC & DC");
+
+        let disk_idle = manifest
+            .planned_changes
+            .iter()
+            .find(|c| c.setting_guid == format_guid(&SETTING_DISKIDLE))
+            .expect("DISKIDLE must be planned");
+        assert_eq!(disk_idle.target_ac_value, 7200);
+        assert_eq!(disk_idle.target_dc_value, Some(7200));
 
         let serialized = serde_json::to_string_pretty(&manifest).expect("serialize manifest");
         let restored: PowerBackupManifest =

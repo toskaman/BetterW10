@@ -22,6 +22,7 @@ param(
     [switch]$EnableScheduler,
     [switch]$EnableGuard,
     [switch]$EnableMem,
+    [switch]$EnableStartupWarm,
     [switch]$SkipSysMain,
     [switch]$SkipProfile,
     [switch]$SkipDesktopRevert,
@@ -84,6 +85,31 @@ function Test-HasProperty {
     )
     if ($null -eq $InputObject) { return $false }
     return ($null -ne $InputObject.PSObject.Properties[$PropertyName])
+}
+
+function Invoke-NativeCommand {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$FilePath,
+        [string[]]$Arguments = @()
+    )
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        $rawOut = @(& $FilePath @Arguments 2>&1)
+        $exitCode = $LASTEXITCODE
+        $lines = New-Object 'System.Collections.Generic.List[string]'
+        foreach ($item in $rawOut) {
+            if ($null -ne $item) { $lines.Add($item.ToString()) }
+        }
+        return [ordered]@{
+            ExitCode = $exitCode
+            Output   = ($lines.ToArray() -join [Environment]::NewLine)
+        }
+    }
+    finally {
+        $ErrorActionPreference = $prevEap
+    }
 }
 
 function Get-ServiceBackupState {
@@ -163,11 +189,21 @@ function Get-PsProfileBackupState {
 }
 
 function Resolve-DesktopRevertDir {
-    $baseDesktop = if (-not [string]::IsNullOrWhiteSpace($env:USERPROFILE)) {
+    $specialDesktop = [System.Environment]::GetFolderPath([System.Environment+SpecialFolder]::DesktopDirectory)
+    $baseDesktop = if (-not [string]::IsNullOrWhiteSpace($specialDesktop)) {
+        $specialDesktop
+    }
+    elseif (-not [string]::IsNullOrWhiteSpace($env:USERPROFILE)) {
         Join-Path $env:USERPROFILE "Desktop"
     }
     else {
-        [Environment]::GetFolderPath("Desktop")
+        [System.Environment]::GetFolderPath([System.Environment+SpecialFolder]::Desktop)
+    }
+    if ([string]::IsNullOrWhiteSpace($baseDesktop) -and -not [string]::IsNullOrWhiteSpace($env:PUBLIC)) {
+        $baseDesktop = Join-Path $env:PUBLIC "Desktop"
+    }
+    if ([string]::IsNullOrWhiteSpace($baseDesktop)) {
+        throw "Unable to resolve Desktop directory for Revert-BetterW10."
     }
     return (Join-Path $baseDesktop "Revert-BetterW10")
 }
@@ -226,21 +262,129 @@ function Get-ClipboardBackupState {
     }
 }
 
+function Stop-WinTurboProcessGracefully {
+    [CmdletBinding(SupportsShouldProcess = $true)]
+    param(
+        [string]$ProcessName,
+        [int]$TimeoutMs = 3000
+    )
+
+    $procs = @(Get-Process -Name $ProcessName -ErrorAction SilentlyContinue)
+    if ($procs.Count -eq 0) { return }
+
+    if ($PSCmdlet.ShouldProcess("$ProcessName.exe", "Gracefully stop running daemon process(es) before redeployment")) {
+        foreach ($p in $procs) {
+            try {
+                if (-not $p.HasExited) {
+                    if ($p.MainWindowHandle -ne [IntPtr]::Zero) {
+                        [void]$p.CloseMainWindow()
+                    }
+                    else {
+                        [void](Invoke-NativeCommand -FilePath "taskkill.exe" -Arguments @("/PID", $p.Id.ToString()))
+                    }
+                }
+            }
+            catch {
+                # Process may have already exited
+            }
+        }
+
+        $deadline = [DateTime]::UtcNow.AddMilliseconds($TimeoutMs)
+        foreach ($p in $procs) {
+            try {
+                if (-not $p.HasExited) {
+                    $remaining = [int][Math]::Max(0, ($deadline - [DateTime]::UtcNow).TotalMilliseconds)
+                    if ($remaining -gt 0) {
+                        [void]$p.WaitForExit($remaining)
+                    }
+                }
+                if (-not $p.HasExited) {
+                    Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+                }
+            }
+            catch {
+                # Process may have already exited
+            }
+        }
+
+        Start-Sleep -Milliseconds 200
+        Write-Host "[REDEPLOY] Stopped $ProcessName.exe"
+    }
+}
+
+function Stop-WinTurboActiveComponents {
+    [CmdletBinding(SupportsShouldProcess = $true)]
+    param(
+        [string]$TargetServiceName = "WinTurboIndex"
+    )
+
+    $wtSvc = Get-Service -Name $TargetServiceName -ErrorAction SilentlyContinue
+    if ($null -ne $wtSvc -and $wtSvc.Status -ne [System.ServiceProcess.ServiceControllerStatus]::Stopped) {
+        if ($PSCmdlet.ShouldProcess($TargetServiceName, "Stop Windows service $TargetServiceName before binary copy")) {
+            try {
+                Stop-Service -Name $TargetServiceName -Force -ErrorAction Stop
+                $wtSvc.WaitForStatus([System.ServiceProcess.ServiceControllerStatus]::Stopped, [TimeSpan]::FromSeconds(15))
+                Write-Host "[REDEPLOY] Stopped service $TargetServiceName"
+            }
+            catch {
+                Write-Warning "[REDEPLOY] Stop-Service $TargetServiceName failed ($($_.Exception.Message)); terminating ntfs-index.exe"
+                Stop-WinTurboProcessGracefully -ProcessName "ntfs-index" -TimeoutMs 2000
+            }
+        }
+    }
+
+    Stop-WinTurboProcessGracefully -ProcessName "ntfs-index" -TimeoutMs 2000
+
+    foreach ($procName in @("win-ui-daemon", "win-scheduler", "win-guard", "win-mem", "win-startup-cache", "win-bg")) {
+        Stop-WinTurboProcessGracefully -ProcessName $procName -TimeoutMs 3000
+    }
+}
+
 function Resolve-NtfsIndexServiceArgs {
-    param([string]$ExePath)
-    try {
-        $helpOut = (& $ExePath --help 2>&1) -join "`n"
-        if ($helpOut -match "(?m)(?:^|\s)--service(?:\s|,|$)") {
-            return "`"$ExePath`" --service"
-        }
-        if ($helpOut -match "(?m)^\s+service\b") {
-            return "`"$ExePath`" service"
+    [CmdletBinding(SupportsShouldProcess = $true)]
+    param(
+        [string]$ExePath,
+        [string]$BaseDir = "",
+        [string]$ProbeExePath = ""
+    )
+
+    $effectiveBaseDir = if (-not [string]::IsNullOrWhiteSpace($BaseDir)) {
+        $BaseDir
+    }
+    else {
+        Split-Path -Parent (Split-Path -Parent $ExePath)
+    }
+    $cacheDir = (Join-Path $effectiveBaseDir "cache").TrimEnd('\')
+    if (-not (Test-Path -LiteralPath $cacheDir)) {
+        if ($PSCmdlet.ShouldProcess($cacheDir, "Create NTFS index snapshot cache directory")) {
+            New-Item -ItemType Directory -Path $cacheDir -Force | Out-Null
         }
     }
-    catch {
-        # Fallback to plain executable path if --help is unsupported
+
+    $probePath = if (-not [string]::IsNullOrWhiteSpace($ProbeExePath) -and (Test-Path -LiteralPath $ProbeExePath)) {
+        $ProbeExePath
     }
-    return "`"$ExePath`""
+    else {
+        $ExePath
+    }
+
+    $snapshotArg = "--snapshot-dir `"$cacheDir`""
+    if (Test-Path -LiteralPath $probePath) {
+        try {
+            $helpRes = Invoke-NativeCommand -FilePath $probePath -Arguments @("--help")
+            $helpOut = $helpRes.Output
+            if ($helpOut -match "(?m)(?:^|\s)--service(?:\s|,|$)") {
+                return "`"$ExePath`" --service $snapshotArg"
+            }
+            if ($helpOut -match "(?m)^\s+service\b") {
+                return "`"$ExePath`" service $snapshotArg"
+            }
+        }
+        catch {
+            # Fallback to plain executable path if --help is unsupported
+        }
+    }
+    return "`"$ExePath`" $snapshotArg"
 }
 
 function Register-WinTurboDaemonTask {
@@ -268,7 +412,10 @@ function Register-WinTurboDaemonTask {
             New-Item -ItemType Directory -Path $logParent -Force | Out-Null
         }
 
-        $currentUser = "$env:USERDOMAIN\$env:USERNAME"
+        $currentUser = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+        if ([string]::IsNullOrWhiteSpace($currentUser)) {
+            $currentUser = if (-not [string]::IsNullOrWhiteSpace($env:USERDOMAIN)) { "$env:USERDOMAIN\$env:USERNAME" } else { $env:USERNAME }
+        }
         $action = New-ScheduledTaskAction -Execute $BgLauncherExe -Argument $bgArgs -WorkingDirectory $WorkingDirectory
         $trigger = New-ScheduledTaskTrigger -AtLogOn -User $currentUser
         $principal = New-ScheduledTaskPrincipal -UserId $currentUser -LogonType Interactive -RunLevel Highest
@@ -294,8 +441,16 @@ function Register-WinTurboDaemonTask {
         if (-not $running) {
             if ($PSCmdlet.ShouldProcess($ExePath, "Start $ProcessName daemon via win-bg.exe")) {
                 Start-ScheduledTask -TaskName $DaemonTaskName -ErrorAction SilentlyContinue
-                Start-Sleep -Milliseconds 400
-                $runningAfter = Get-Process -Name $ProcessName -ErrorAction SilentlyContinue
+                $runningAfter = $null
+                $pollDeadline = [DateTime]::UtcNow.AddSeconds(5)
+                while ([DateTime]::UtcNow -lt $pollDeadline) {
+                    $runningAfter = Get-Process -Name $ProcessName -ErrorAction SilentlyContinue
+                    if ($runningAfter) { break }
+                    Start-Sleep -Milliseconds 250
+                }
+                if (-not $runningAfter) {
+                    $runningAfter = Get-Process -Name $ProcessName -ErrorAction SilentlyContinue
+                }
                 if (-not $runningAfter) {
                     Start-Process -FilePath $BgLauncherExe -ArgumentList $bgArgs -WorkingDirectory $WorkingDirectory -WindowStyle Hidden
                 }
@@ -313,7 +468,11 @@ function Install-DesktopRevertKit {
     param(
         [string]$RevertDir,
         [string]$LocalRollbackScript,
-        [string]$InstallRoot
+        [string]$InstallRoot,
+        [string]$BinDir,
+        [string]$BackupPath,
+        [string]$ServiceName,
+        [string]$TaskName
     )
 
     $batPath = Join-Path $RevertDir "REVERT_BETTERW10.bat"
@@ -337,6 +496,10 @@ cd /d "%SystemRoot%\System32"
 set "INSTALL_ROOT=$InstallRoot"
 set "LOG_FILE=$logPath"
 set "ROLLBACK_SCRIPT=$LocalRollbackScript"
+set "BIN_DIR=$BinDir"
+set "BACKUP_PATH=$BackupPath"
+set "SERVICE_NAME=$ServiceName"
+set "TASK_NAME=$TaskName"
 if not exist "%INSTALL_ROOT%" mkdir "%INSTALL_ROOT%"
 if not exist "%ROLLBACK_SCRIPT%" (
     echo [ERROR] Local rollback script not found: %ROLLBACK_SCRIPT%
@@ -345,7 +508,7 @@ if not exist "%ROLLBACK_SCRIPT%" (
 )
 echo [BetterW10] Reverting OS integration...
 echo [BetterW10] Log file: %LOG_FILE%
-powershell -NoProfile -ExecutionPolicy Bypass -File "%ROLLBACK_SCRIPT%" > "%LOG_FILE%" 2>&1
+powershell -NoProfile -ExecutionPolicy Bypass -File "%ROLLBACK_SCRIPT%" -BinDir "%BIN_DIR%" -BackupPath "%BACKUP_PATH%" -ServiceName "%SERVICE_NAME%" -TaskName "%TASK_NAME%" > "%LOG_FILE%" 2>&1
 set "RC=%errorlevel%"
 type "%LOG_FILE%"
 echo.
@@ -370,7 +533,8 @@ if (-not $WhatIfPreference -and -not (Test-IsAdministrator)) {
     throw "deploy.ps1 must be run from an elevated (Administrator) PowerShell session."
 }
 
-$resolvedBinDir = [System.IO.Path]::GetFullPath($BinDir)
+$resolvedBinDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($BinDir)
+$BackupPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($BackupPath)
 $installRoot = Split-Path -Parent $resolvedBinDir
 $installScriptsDir = Join-Path $installRoot "scripts"
 $logsDir = Join-Path $installRoot "logs"
@@ -378,11 +542,13 @@ $backupDir = Split-Path -Parent $BackupPath
 $psProfilePath = Resolve-PowerShellProfilePath
 $desktopRevertDir = Resolve-DesktopRevertDir
 
+$resolvedSource = ""
 if (-not [string]::IsNullOrWhiteSpace($SourceBinDir)) {
-    $resolvedSource = [System.IO.Path]::GetFullPath($SourceBinDir)
+    $resolvedSource = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($SourceBinDir)
     if (-not (Test-Path -LiteralPath $resolvedSource)) {
         throw "SourceBinDir does not exist: $resolvedSource"
     }
+    Stop-WinTurboActiveComponents -TargetServiceName $ServiceName
     if ($PSCmdlet.ShouldProcess($resolvedBinDir, "Copy WinTurbo binaries from $resolvedSource")) {
         if (-not (Test-Path -LiteralPath $resolvedBinDir)) {
             New-Item -ItemType Directory -Path $resolvedBinDir -Force | Out-Null
@@ -482,10 +648,24 @@ $requiredExes.Add($winBgExe)
 foreach ($optDaemon in $selectedOptionalDaemons) {
     $requiredExes.Add((Join-Path $resolvedBinDir $optDaemon.exeName))
 }
+if ($EnableStartupWarm) {
+    $requiredExes.Add((Join-Path $resolvedBinDir "win-startup-cache.exe"))
+}
 
 foreach ($requiredExe in $requiredExes) {
     if (-not (Test-Path -LiteralPath $requiredExe)) {
-        throw "Required WinTurbo binary not found: $requiredExe (pass -SourceBinDir or place binaries in -BinDir)."
+        $whatIfSourceCandidate = if ($WhatIfPreference -and -not [string]::IsNullOrWhiteSpace($resolvedSource)) {
+            Join-Path $resolvedSource (Split-Path -Leaf $requiredExe)
+        }
+        else {
+            ""
+        }
+        if (-not [string]::IsNullOrWhiteSpace($whatIfSourceCandidate) -and (Test-Path -LiteralPath $whatIfSourceCandidate)) {
+            Write-Host "[WHATIF] Verified binary in SourceBinDir: $whatIfSourceCandidate"
+        }
+        else {
+            throw "Required WinTurbo binary not found: $requiredExe (pass -SourceBinDir or place binaries in -BinDir)."
+        }
     }
 }
 
@@ -502,7 +682,7 @@ foreach ($optDaemon in $selectedOptionalDaemons) {
 # 1. Backup current state once (idempotent: never overwrite existing pre-deploy backup)
 if (-not (Test-Path -LiteralPath $BackupPath)) {
     if ($PSCmdlet.ShouldProcess($BackupPath, "Create pre-deployment backup-state.json")) {
-        if (-not (Test-Path -LiteralPath $backupDir)) {
+        if (-not [string]::IsNullOrWhiteSpace($backupDir) -and -not (Test-Path -LiteralPath $backupDir)) {
             New-Item -ItemType Directory -Path $backupDir -Force | Out-Null
         }
         $backupObj = [ordered]@{
@@ -531,6 +711,9 @@ else {
     if ($PSCmdlet.ShouldProcess($BackupPath, "Merge v2 metadata into existing backup-state.json")) {
         $rawExisting = [System.IO.File]::ReadAllText($BackupPath, [System.Text.Encoding]::UTF8)
         $existingBackup = $rawExisting | ConvertFrom-Json
+        if ($null -eq $existingBackup) {
+            throw "Existing backup-state.json at $BackupPath is empty or invalid JSON."
+        }
         $changed = $false
 
         if ($optionalBackupEntries.Count -gt 0) {
@@ -591,9 +774,9 @@ if ($null -ne $wsearchSvc) {
         }
     }
     if ($PSCmdlet.ShouldProcess("WSearch", "Disable WSearch startup via sc.exe")) {
-        $scOut = & sc.exe config WSearch start= disabled 2>&1
-        if ($LASTEXITCODE -ne 0) {
-            throw "Failed to disable WSearch via sc.exe (exit $LASTEXITCODE): $scOut"
+        $scRes = Invoke-NativeCommand -FilePath "sc.exe" -Arguments @("config", "WSearch", "start=", "disabled")
+        if ($scRes.ExitCode -ne 0) {
+            throw "Failed to disable WSearch via sc.exe (exit $($scRes.ExitCode)): $($scRes.Output)"
         }
         Write-Host "[SERVICE] WSearch stopped and disabled"
     }
@@ -610,33 +793,42 @@ if (-not $SkipSysMain) {
             }
         }
         if ($PSCmdlet.ShouldProcess("SysMain", "Disable SysMain startup via sc.exe")) {
-            $scOut = & sc.exe config SysMain start= disabled 2>&1
-            if ($LASTEXITCODE -ne 0) {
-                throw "Failed to disable SysMain via sc.exe (exit $LASTEXITCODE): $scOut"
+            $scRes = Invoke-NativeCommand -FilePath "sc.exe" -Arguments @("config", "SysMain", "start=", "disabled")
+            if ($scRes.ExitCode -ne 0) {
+                throw "Failed to disable SysMain via sc.exe (exit $($scRes.ExitCode)): $($scRes.Output)"
             }
             Write-Host "[SERVICE] SysMain stopped and disabled"
         }
     }
 }
 
-$serviceBinCmd = Resolve-NtfsIndexServiceArgs -ExePath $ntfsIndexExe
+$ntfsProbeExe = if ((Test-Path -LiteralPath $ntfsIndexExe) -or [string]::IsNullOrWhiteSpace($resolvedSource)) {
+    $ntfsIndexExe
+}
+else {
+    Join-Path $resolvedSource "ntfs-index.exe"
+}
+$serviceBinCmd = Resolve-NtfsIndexServiceArgs -ExePath $ntfsIndexExe -BaseDir $installRoot -ProbeExePath $ntfsProbeExe
+$nativePassingVar = Get-Variable -Name "PSNativeCommandArgumentPassing" -ErrorAction SilentlyContinue
+$useLegacyArgPassing = ($null -eq $nativePassingVar) -or ([string]$nativePassingVar.Value -ieq "Legacy")
+$scBinPathArg = if ($useLegacyArgPassing) { $serviceBinCmd.Replace('"', '\"') } else { $serviceBinCmd }
 $existingWinTurboSvc = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
 if ($null -eq $existingWinTurboSvc) {
     if ($PSCmdlet.ShouldProcess($ServiceName, "Create Windows service pointing to $serviceBinCmd")) {
-        $createOut = & sc.exe create $ServiceName binPath= $serviceBinCmd start= auto DisplayName= "WinTurbo NTFS USN Indexer" 2>&1
-        if ($LASTEXITCODE -ne 0) {
-            throw "sc.exe create $ServiceName failed (exit $LASTEXITCODE): $createOut"
+        $createRes = Invoke-NativeCommand -FilePath "sc.exe" -Arguments @("create", $ServiceName, "binPath=", $scBinPathArg, "start=", "auto", "DisplayName=", "WinTurbo NTFS USN Indexer")
+        if ($createRes.ExitCode -ne 0) {
+            throw "sc.exe create $ServiceName failed (exit $($createRes.ExitCode)): $($createRes.Output)"
         }
-        & sc.exe description $ServiceName "High-speed NTFS USN journal indexer for WinTurbo." | Out-Null
-        & sc.exe failure $ServiceName reset= 86400 actions= restart/5000/restart/10000/restart/30000 | Out-Null
+        [void](Invoke-NativeCommand -FilePath "sc.exe" -Arguments @("description", $ServiceName, "High-speed NTFS USN journal indexer for WinTurbo."))
+        [void](Invoke-NativeCommand -FilePath "sc.exe" -Arguments @("failure", $ServiceName, "reset=", "86400", "actions=", "restart/5000/restart/10000/restart/30000"))
         Write-Host "[SERVICE] Created $ServiceName -> $serviceBinCmd"
     }
 }
 else {
     if ($PSCmdlet.ShouldProcess($ServiceName, "Update existing Windows service configuration")) {
-        $cfgOut = & sc.exe config $ServiceName binPath= $serviceBinCmd start= auto DisplayName= "WinTurbo NTFS USN Indexer" 2>&1
-        if ($LASTEXITCODE -ne 0) {
-            throw "sc.exe config $ServiceName failed (exit $LASTEXITCODE): $cfgOut"
+        $cfgRes = Invoke-NativeCommand -FilePath "sc.exe" -Arguments @("config", $ServiceName, "binPath=", $scBinPathArg, "start=", "auto", "DisplayName=", "WinTurbo NTFS USN Indexer")
+        if ($cfgRes.ExitCode -ne 0) {
+            throw "sc.exe config $ServiceName failed (exit $($cfgRes.ExitCode)): $($cfgRes.Output)"
         }
         Write-Host "[SERVICE] Updated $ServiceName -> $serviceBinCmd"
     }
@@ -689,8 +881,11 @@ if ($PSCmdlet.ShouldProcess("HKCU:\Environment\Path", "Prepend $resolvedBinDir w
 
         $newRawPath = ($cleanEntries.ToArray()) -join ';'
         $envWriteKey.SetValue($pathValName, $newRawPath, $valueKind)
+        $wtExePath = Join-Path $resolvedBinDir "wt.exe"
+        $envWriteKey.SetValue("WINTURBO_WT_PATH", $wtExePath, [Microsoft.Win32.RegistryValueKind]::String)
+        $env:WINTURBO_WT_PATH = $wtExePath
         Send-EnvironmentSettingChange
-        Write-Host "[PATH] Prepended $resolvedBinDir to User PATH"
+        Write-Host "[PATH] Prepended $resolvedBinDir to User PATH and set User WINTURBO_WT_PATH=$wtExePath"
     }
     finally {
         $envWriteKey.Dispose()
@@ -733,10 +928,72 @@ foreach ($optDaemon in $selectedOptionalDaemons) {
         -SkipStart:$SkipDaemonStart
 }
 
+# 6b. Optionally learn startup session profile and register WinTurboStartupWarm logon task
+if ($EnableStartupWarm) {
+    $winStartupCacheExe = Join-Path $resolvedBinDir "win-startup-cache.exe"
+    $startupProfilePath = Join-Path $installRoot "session.wtprof"
+
+    if ($PSCmdlet.ShouldProcess($startupProfilePath, "Learn startup session profile via win-startup-cache.exe")) {
+        if (-not (Test-Path -LiteralPath $installRoot)) {
+            New-Item -ItemType Directory -Path $installRoot -Force | Out-Null
+        }
+        $learnRes = Invoke-NativeCommand -FilePath $winStartupCacheExe -Arguments @("learn", "--out", $startupProfilePath, "--max-mb", "128")
+        if ($learnRes.ExitCode -ne 0) {
+            Write-Warning "[STARTUP-WARM] win-startup-cache learn returned exit $($learnRes.ExitCode): $($learnRes.Output)"
+        }
+        else {
+            Write-Host "[STARTUP-WARM] Learned startup profile at $startupProfilePath"
+        }
+    }
+
+    $startupProbeExe = if ((Test-Path -LiteralPath $winStartupCacheExe) -or [string]::IsNullOrWhiteSpace($resolvedSource)) {
+        $winStartupCacheExe
+    }
+    else {
+        Join-Path $resolvedSource "win-startup-cache.exe"
+    }
+
+    $warmArgs = "warm --profile `"$startupProfilePath`""
+    if (Test-Path -LiteralPath $startupProbeExe) {
+        try {
+            $warmHelpRes = Invoke-NativeCommand -FilePath $startupProbeExe -Arguments @("warm", "--help")
+            $warmHelp = $warmHelpRes.Output
+            if ($warmHelpRes.ExitCode -eq 0 -and -not [string]::IsNullOrWhiteSpace($warmHelp)) {
+                if ($warmHelp -match '(?m)(?:^|\s)--profile(?:\s|,|=|$)') {
+                    $warmArgs = "warm --profile `"$startupProfilePath`""
+                }
+                elseif ($warmHelp -match '(?m)(?:^|\s)--in(?:\s|,|=|$)') {
+                    $warmArgs = "warm --in `"$startupProfilePath`""
+                }
+                elseif ($warmHelp -match '(?m)(?:^|\s)--file(?:\s|,|=|$)') {
+                    $warmArgs = "warm --file `"$startupProfilePath`""
+                }
+                else {
+                    $warmArgs = "warm `"$startupProfilePath`""
+                }
+            }
+        }
+        catch {
+            $warmArgs = "warm --profile `"$startupProfilePath`""
+        }
+    }
+
+    Register-WinTurboDaemonTask `
+        -DaemonTaskName "WinTurboStartupWarm" `
+        -Description "WinTurbo Startup Session Profile Pre-Warmer" `
+        -BgLauncherExe $winBgExe `
+        -LogPath (Join-Path $logsDir "WinTurboStartupWarm.log") `
+        -ExePath $winStartupCacheExe `
+        -Arguments $warmArgs `
+        -WorkingDirectory $resolvedBinDir `
+        -ProcessName "win-startup-cache" `
+        -SkipStart
+}
+
 # 7. Wire WinTurbo.psm1 into $PROFILE.CurrentUserAllHosts (fenced, reversible)
 if (-not $SkipProfile) {
     $localPsm1 = Join-Path $installScriptsDir "WinTurbo.psm1"
-    if (Test-Path -LiteralPath $localPsm1) {
+    if ((Test-Path -LiteralPath $localPsm1) -or $WhatIfPreference) {
         if ($PSCmdlet.ShouldProcess($psProfilePath, "Add WinTurbo.psm1 fenced import block to PowerShell profile")) {
             try {
                 $profDir = Split-Path -Parent $psProfilePath
@@ -747,8 +1004,10 @@ if (-not $SkipProfile) {
                     throw [System.IO.DirectoryNotFoundException]::new("Profile directory could not be created (possibly blocked by Controlled Folder Access): $profDir")
                 }
                 $escapedPsm1 = $localPsm1.Replace("'", "''")
+                $escapedWtExe = (Join-Path $resolvedBinDir "wt.exe").Replace('`', '``').Replace('"', '`"').Replace('$', '`$')
                 $fencedBlock = @(
                     "# >>> WinTurbo >>>",
+                    "`$env:WINTURBO_WT_PATH = `"$escapedWtExe`"",
                     "if (Test-Path -LiteralPath '$escapedPsm1') {",
                     "    Import-Module -Name '$escapedPsm1' -DisableNameChecking -ErrorAction SilentlyContinue",
                     "    if (Get-Command Enable-WinTurboAliases -ErrorAction SilentlyContinue) { Enable-WinTurboAliases }",
@@ -765,7 +1024,7 @@ if (-not $SkipProfile) {
 
                 $pattern = '(?s)# >>> WinTurbo >>>.*?# <<< WinTurbo <<<'
                 if ($existingProfile -match $pattern) {
-                    $updatedProfile = [System.Text.RegularExpressions.Regex]::Replace($existingProfile, $pattern, $fencedBlock)
+                    $updatedProfile = [System.Text.RegularExpressions.Regex]::Replace($existingProfile, $pattern, $fencedBlock.Replace('$', '$$'))
                 }
                 elseif ([string]::IsNullOrWhiteSpace($existingProfile)) {
                     $updatedProfile = $fencedBlock + "`r`n"
@@ -791,7 +1050,11 @@ if (-not $SkipDesktopRevert) {
     Install-DesktopRevertKit `
         -RevertDir $desktopRevertDir `
         -LocalRollbackScript $localRollbackScript `
-        -InstallRoot $installRoot
+        -InstallRoot $installRoot `
+        -BinDir $resolvedBinDir `
+        -BackupPath $BackupPath `
+        -ServiceName $ServiceName `
+        -TaskName $TaskName
 }
 
 Write-Host "[DONE] WinTurbo OS integration deployed cleanly."
