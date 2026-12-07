@@ -4,7 +4,6 @@
 .DESCRIPTION
     - Stops and deletes WinTurboIndex service.
     - Restores WSearch and SysMain (if backed up) original start types and running states.
-    - Removes IFEO Debugger value on taskmgr.exe (or restores original value if present).
     - Removes BinDir from User PATH cleanly and broadcasts WM_SETTINGCHANGE.
     - Gracefully stops child daemons (win-ui-daemon, win-scheduler, win-guard, win-mem) then win-bg, unregisters scheduled tasks, and restores EnableClipboardHistory.
     - Restores $PROFILE.CurrentUserAllHosts, win-power/win-explorer-fix backups, hosts entries, and removes Desktop Revert-BetterW10 folder.
@@ -389,36 +388,34 @@ if ($backup -and (Test-HasProperty -InputObject $backup -PropertyName "sysMain")
     }
 }
 
-# 3. Remove or restore IFEO Debugger on taskmgr.exe
-$ifeoKeyPath = if ($backup -and $backup.ifeoTaskmgr -and $backup.ifeoTaskmgr.keyPath) {
-    [string]$backup.ifeoTaskmgr.keyPath
-}
-else {
-    "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\taskmgr.exe"
-}
+# 3. Optional silent legacy cleanup if an older backup-state.json contains ifeoTaskmgr
+if ($backup -and (Test-HasProperty -InputObject $backup -PropertyName "ifeoTaskmgr") -and $null -ne $backup.ifeoTaskmgr) {
+    $ifeoKeyPath = if ((Test-HasProperty -InputObject $backup.ifeoTaskmgr -PropertyName "keyPath") -and -not [string]::IsNullOrWhiteSpace([string]$backup.ifeoTaskmgr.keyPath)) {
+        [string]$backup.ifeoTaskmgr.keyPath
+    }
+    else {
+        "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\taskmgr.exe"
+    }
 
-if (Test-Path -LiteralPath $ifeoKeyPath) {
-    if ($PSCmdlet.ShouldProcess($ifeoKeyPath, "Remove or restore IFEO Debugger value")) {
-        if ($backup -and $backup.ifeoTaskmgr -and $backup.ifeoTaskmgr.hadDebugger) {
-            Set-ItemProperty -LiteralPath $ifeoKeyPath -Name "Debugger" -Value ([string]$backup.ifeoTaskmgr.originalDebugger) -Type String
-            Write-Host "[IFEO] Restored original taskmgr.exe Debugger"
-        }
-        else {
-            $item = Get-Item -LiteralPath $ifeoKeyPath
-            if (@($item.GetValueNames()) -contains "Debugger") {
-                Remove-ItemProperty -LiteralPath $ifeoKeyPath -Name "Debugger" -Force
+    if (Test-Path -LiteralPath $ifeoKeyPath) {
+        if ($PSCmdlet.ShouldProcess($ifeoKeyPath, "Remove or restore legacy IFEO Debugger value")) {
+            $hadDebugger = (Test-HasProperty -InputObject $backup.ifeoTaskmgr -PropertyName "hadDebugger") -and ($backup.ifeoTaskmgr.hadDebugger -eq $true)
+            if ($hadDebugger) {
+                Set-ItemProperty -LiteralPath $ifeoKeyPath -Name "Debugger" -Value ([string]$backup.ifeoTaskmgr.originalDebugger) -Type String
             }
-            $refreshed = Get-Item -LiteralPath $ifeoKeyPath
-            $keyExisted = if ($backup -and $backup.ifeoTaskmgr) { [bool]$backup.ifeoTaskmgr.keyExisted } else { $false }
-            if (-not $keyExisted -and $refreshed.ValueCount -eq 0 -and $refreshed.SubKeyCount -eq 0) {
-                Remove-Item -LiteralPath $ifeoKeyPath -Force
+            else {
+                $item = Get-Item -LiteralPath $ifeoKeyPath
+                if (@($item.GetValueNames()) -contains "Debugger") {
+                    Remove-ItemProperty -LiteralPath $ifeoKeyPath -Name "Debugger" -Force
+                }
+                $refreshed = Get-Item -LiteralPath $ifeoKeyPath
+                $keyExisted = (Test-HasProperty -InputObject $backup.ifeoTaskmgr -PropertyName "keyExisted") -and ($backup.ifeoTaskmgr.keyExisted -eq $true)
+                if (-not $keyExisted -and $refreshed.ValueCount -eq 0 -and $refreshed.SubKeyCount -eq 0) {
+                    Remove-Item -LiteralPath $ifeoKeyPath -Force
+                }
             }
-            Write-Host "[IFEO] Removed taskmgr.exe Debugger"
         }
     }
-}
-else {
-    Write-Host "[IFEO] taskmgr.exe key already absent"
 }
 
 # 4. Remove BinDir from User PATH cleanly
@@ -684,25 +681,6 @@ if (-not $WhatIfPreference) {
     Test-ServiceRestoredState -Name "WSearch" -ExpectedStart $targetWSearchStart -ShouldBeRunning $shouldStartWSearch -Failures $failures
     if ($null -ne $sysMainRestoreInfo) {
         Test-ServiceRestoredState -Name "SysMain" -ExpectedStart ([string]$sysMainRestoreInfo.targetStart) -ShouldBeRunning ([bool]$sysMainRestoreInfo.shouldStart) -Failures $failures
-    }
-
-    # Check IFEO absent (unless originally present)
-    $expectedDebugger = if ($backup -and $backup.ifeoTaskmgr -and $backup.ifeoTaskmgr.hadDebugger) {
-        [string]$backup.ifeoTaskmgr.originalDebugger
-    } else { $null }
-
-    $actualDebugger = $null
-    if (Test-Path -LiteralPath $ifeoKeyPath) {
-        $ifeoItem = Get-Item -LiteralPath $ifeoKeyPath
-        if (@($ifeoItem.GetValueNames()) -contains "Debugger") {
-            $actualDebugger = [string]$ifeoItem.GetValue("Debugger")
-        }
-    }
-    if ($actualDebugger -ne $expectedDebugger) {
-        $failures.Add("IFEO taskmgr.exe Debugger mismatch (actual='$actualDebugger', expected='$expectedDebugger')")
-    }
-    else {
-        Write-Host "[VERIFY PASS] IFEO taskmgr.exe Debugger clean"
     }
 
     # Check User PATH clean

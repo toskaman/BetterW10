@@ -4,7 +4,6 @@
 .DESCRIPTION
     - Backs up pre-existing registry, service, and User PATH state to C:\win-turbo\backup-state.json (once).
     - Disables WSearch and registers/starts ntfs-index.exe as Windows Service WinTurboIndex.
-    - Sets official IFEO Debugger key on taskmgr.exe -> win-telemetry.exe (Sysinternals pattern).
     - Prepends BinDir to User PATH cleanly without duplicates and broadcasts WM_SETTINGCHANGE.
     - Disables native Windows Clipboard History (EnableClipboardHistory = 0) and registers/starts win-ui-daemon.exe via win-bg.exe (zero console windows).
     - Optionally registers/starts win-scheduler, win-guard, and win-mem daemons via opt-in switches (routed through win-bg.exe).
@@ -23,7 +22,6 @@ param(
     [switch]$EnableScheduler,
     [switch]$EnableGuard,
     [switch]$EnableMem,
-    [switch]$ReplaceTaskMgr,
     [switch]$SkipSysMain,
     [switch]$SkipProfile,
     [switch]$SkipDesktopRevert,
@@ -172,30 +170,6 @@ function Resolve-DesktopRevertDir {
         [Environment]::GetFolderPath("Desktop")
     }
     return (Join-Path $baseDesktop "Revert-BetterW10")
-}
-
-function Get-IfeoBackupState {
-    $ifeoPath = "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\taskmgr.exe"
-    if (-not (Test-Path -LiteralPath $ifeoPath)) {
-        return [ordered]@{
-            keyPath          = $ifeoPath
-            keyExisted       = $false
-            hadDebugger      = $false
-            originalDebugger = $null
-        }
-    }
-
-    $item = Get-Item -LiteralPath $ifeoPath
-    $valNames = @($item.GetValueNames())
-    $hasDebugger = $valNames -contains "Debugger"
-    $orig = if ($hasDebugger) { [string]$item.GetValue("Debugger") } else { $null }
-
-    return [ordered]@{
-        keyPath          = $ifeoPath
-        keyExisted       = $true
-        hadDebugger      = $hasDebugger
-        originalDebugger = $orig
-    }
 }
 
 function Get-UserPathBackupState {
@@ -540,7 +514,6 @@ if (-not (Test-Path -LiteralPath $BackupPath)) {
             optionalTasks     = $optionalBackupEntries.ToArray()
             wsearch           = Get-WSearchBackupState
             sysMain           = if (-not $SkipSysMain) { Get-SysMainBackupState } else { $null }
-            ifeoTaskmgr       = Get-IfeoBackupState
             userPath          = Get-UserPathBackupState
             clipboard         = Get-ClipboardBackupState
             psProfile         = if (-not $SkipProfile) { Get-PsProfileBackupState -ProfilePath $psProfilePath } else { $null }
@@ -678,23 +651,6 @@ if (-not $SkipServiceStart) {
             Write-Host "[SERVICE] Started $ServiceName"
         }
     }
-}
-
-# 3. Official IFEO Debugger key on taskmgr.exe (opt-in via -ReplaceTaskMgr)
-# NEVER modifies C:\Windows\System32\taskmgr.exe or Winlogon\Shell.
-$ifeoKeyPath = "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\taskmgr.exe"
-$ifeoDebuggerValue = "`"$winTelemetryExe`""
-if ($ReplaceTaskMgr) {
-    if ($PSCmdlet.ShouldProcess($ifeoKeyPath, "Set IFEO Debugger -> $ifeoDebuggerValue")) {
-        if (-not (Test-Path -LiteralPath $ifeoKeyPath)) {
-            New-Item -Path $ifeoKeyPath -Force | Out-Null
-        }
-        Set-ItemProperty -LiteralPath $ifeoKeyPath -Name "Debugger" -Value $ifeoDebuggerValue -Type String
-        Write-Host "[IFEO] taskmgr.exe Debugger -> $ifeoDebuggerValue"
-    }
-}
-else {
-    Write-Host "[IFEO] Keeping native Windows taskmgr.exe (pass -ReplaceTaskMgr to bind win-telemetry.exe)"
 }
 
 # 4. Prepend BinDir to User PATH cleanly without duplicates

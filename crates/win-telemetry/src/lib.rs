@@ -897,38 +897,6 @@ pub fn percentile(sorted: &[f64], p: f64) -> f64 {
     sorted[idx]
 }
 
-pub fn is_ifeo_bare_taskmgr(raw_args: &[String]) -> bool {
-    if raw_args.len() >= 2 {
-        let lower = raw_args[1].to_ascii_lowercase();
-        if lower.ends_with("taskmgr.exe") || lower.ends_with("taskmgr") {
-            return raw_args[2..].iter().all(|a| a.starts_with('/'));
-        }
-    }
-    false
-}
-
-pub fn sanitize_ifeo_args(raw_args: Vec<String>) -> Vec<String> {
-    if raw_args.len() >= 2 {
-        let lower = raw_args[1].to_ascii_lowercase();
-        if lower.ends_with("taskmgr.exe") || lower.ends_with("taskmgr") {
-            let mut out = Vec::with_capacity(raw_args.len() + 1);
-            out.push(raw_args[0].clone());
-            let rest: Vec<String> = raw_args[2..]
-                .iter()
-                .filter(|a| !a.starts_with('/'))
-                .cloned()
-                .collect();
-            if rest.is_empty() {
-                out.push("watch".to_string());
-            } else {
-                out.extend(rest);
-            }
-            return out;
-        }
-    }
-    raw_args
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1065,39 +1033,5 @@ mod tests {
             before.handle_count,
             after.handle_count
         );
-    }
-
-    #[test]
-    fn ifeo_taskmgr_argument_is_sanitized_cleanly() {
-        let args = vec![
-            r"C:\win-turbo\win-telemetry.exe".to_string(),
-            r"C:\Windows\System32\taskmgr.exe".to_string(),
-        ];
-        assert!(is_ifeo_bare_taskmgr(&args));
-        let cleaned = sanitize_ifeo_args(args);
-        assert_eq!(cleaned, vec![r"C:\win-turbo\win-telemetry.exe", "watch"]);
-
-        let args_with_subcmd = vec![
-            r"C:\win-turbo\win-telemetry.exe".to_string(),
-            r"C:\Windows\System32\taskmgr.exe".to_string(),
-            "snapshot".to_string(),
-            "--json".to_string(),
-        ];
-        assert!(!is_ifeo_bare_taskmgr(&args_with_subcmd));
-        assert_eq!(
-            sanitize_ifeo_args(args_with_subcmd),
-            vec![
-                r"C:\win-turbo\win-telemetry.exe",
-                "snapshot",
-                "--json"
-            ]
-        );
-
-        let normal = vec![
-            r"C:\win-turbo\win-telemetry.exe".to_string(),
-            "bench".to_string(),
-            "--json".to_string(),
-        ];
-        assert_eq!(sanitize_ifeo_args(normal.clone()), normal);
     }
 }

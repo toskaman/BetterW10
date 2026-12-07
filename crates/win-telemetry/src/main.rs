@@ -7,10 +7,10 @@ use mimalloc::MiMalloc;
 use win_safe::collect_self_metrics;
 use win_telemetry::{
     capture_snapshot, capture_snapshot_with_scratch, ctrl_stop_requested, install_ctrl_handler,
-    is_ifeo_bare_taskmgr, is_interactive_console, kill_process, query_process_handles,
-    resume_process, run_stall_trace, run_telemetry_bench, run_tui, sanitize_ifeo_args,
-    set_process_priority, suspend_process, EtwTelemetrySession, OwnedPdhQuery, ProcessPriority,
-    ProcessQueryScratch, SortColumn, TelemetryResult, TuiConfig, ETW_SESSION_NAME,
+    is_interactive_console, kill_process, query_process_handles, resume_process, run_stall_trace,
+    run_telemetry_bench, run_tui, set_process_priority, suspend_process, EtwTelemetrySession,
+    OwnedPdhQuery, ProcessPriority, ProcessQueryScratch, SortColumn, TelemetryResult, TuiConfig,
+    ETW_SESSION_NAME,
 };
 
 #[global_allocator]
@@ -20,7 +20,7 @@ static GLOBAL: MiMalloc = MiMalloc;
 #[command(
     name = "win-telemetry",
     version,
-    about = "Télémétrie native Windows 10 (NtQuerySystemInformation + PDH RAII + ETW + TUI Task Manager + support IFEO taskmgr.exe)"
+    about = "Télémétrie native Windows 10 (NtQuerySystemInformation + PDH RAII + ETW + TUI Task Manager)"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -123,77 +123,58 @@ enum Commands {
 }
 
 fn main() {
-    let raw_args: Vec<String> = std::env::args().collect();
-    let ifeo_bare_taskmgr = is_ifeo_bare_taskmgr(&raw_args);
-    let clean_args = sanitize_ifeo_args(raw_args);
-    let cli = Cli::parse_from(clean_args);
+    let cli = Cli::parse();
 
     let _ = install_ctrl_handler();
 
-    let res = if ifeo_bare_taskmgr {
-        if is_interactive_console() {
-            run_tui(TuiConfig::default())
-        } else {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
-            let exe = std::env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from("win-telemetry.exe"));
-            std::process::Command::new(exe)
-                .arg("top")
-                .creation_flags(CREATE_NEW_CONSOLE)
-                .spawn()
-                .map(|_| ())
-                .map_err(Into::into)
-        }
-    } else {
-        match cli.command {
-            None => {
-                if is_interactive_console() {
-                    run_tui(TuiConfig::default())
-                } else {
-                    cmd_snapshot(20, false, false)
-                }
+    let res = match cli.command {
+        None => {
+            if is_interactive_console() {
+                run_tui(TuiConfig::default())
+            } else {
+                cmd_snapshot(20, false, false)
             }
-            Some(Commands::Top {
-                interval_ms,
-                sort,
-                filter,
-                once,
-                force,
-                limit,
-            }) => run_tui(TuiConfig {
-                interval_ms,
-                sort_by: sort,
-                descending: true,
-                filter,
-                once,
-                force,
-                limit,
-            }),
-            Some(Commands::Handles { pid, limit, json }) => cmd_handles(pid, limit, json),
-            Some(Commands::Kill {
-                pid,
-                exit_code,
-                force,
-            }) => kill_process(pid, exit_code, force),
-            Some(Commands::Suspend { pid, force }) => suspend_process(pid, force),
-            Some(Commands::Resume { pid, force }) => resume_process(pid, force),
-            Some(Commands::Priority { pid, level, force }) => {
-                set_process_priority(pid, level, force)
-            }
-            Some(Commands::Snapshot { top, json, pdh }) => cmd_snapshot(top, json, pdh),
-            Some(Commands::Watch {
-                interval_ms,
-                etw,
-                duration_secs,
-                json,
-                quiet,
-            }) => cmd_watch(interval_ms, etw, duration_secs, json, quiet),
-            Some(Commands::Bench { seconds, hz, json }) => cmd_bench(seconds, hz, json),
-            Some(Commands::Trace {
-                duration_secs,
-                json,
-            }) => cmd_trace(duration_secs, json),
         }
+        Some(Commands::Top {
+            interval_ms,
+            sort,
+            filter,
+            once,
+            force,
+            limit,
+        }) => run_tui(TuiConfig {
+            interval_ms,
+            sort_by: sort,
+            descending: true,
+            filter,
+            once,
+            force,
+            limit,
+        }),
+        Some(Commands::Handles { pid, limit, json }) => cmd_handles(pid, limit, json),
+        Some(Commands::Kill {
+            pid,
+            exit_code,
+            force,
+        }) => kill_process(pid, exit_code, force),
+        Some(Commands::Suspend { pid, force }) => suspend_process(pid, force),
+        Some(Commands::Resume { pid, force }) => resume_process(pid, force),
+        Some(Commands::Priority { pid, level, force }) => {
+            set_process_priority(pid, level, force)
+        }
+        Some(Commands::Snapshot { top, json, pdh }) => cmd_snapshot(top, json, pdh),
+        Some(Commands::Watch {
+            interval_ms,
+            etw,
+            duration_secs,
+            json,
+            quiet,
+        }) => cmd_watch(interval_ms, etw, duration_secs, json, quiet),
+        Some(Commands::Bench { seconds, hz, json }) => cmd_bench(seconds, hz, json),
+        Some(Commands::Trace {
+            duration_secs,
+            json,
+        }) => cmd_trace(duration_secs, json),
     };
 
     if let Err(err) = res {
