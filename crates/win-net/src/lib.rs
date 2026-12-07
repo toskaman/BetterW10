@@ -769,10 +769,10 @@ pub fn apply_network_tuning(
     dry_run: bool,
 ) -> Result<NetBackupManifest, NetError> {
     let audit = audit_network_registry()?;
-    let manifest = NetBackupManifest {
+    let mut manifest = NetBackupManifest {
         schema_version: 1,
         created_unix_secs: unix_timestamp_secs(),
-        applied: !dry_run,
+        applied: false,
         throttle_off_requested: throttle_off,
         original_network_throttling_index: audit.network_throttling_index,
         original_system_responsiveness: audit.system_responsiveness,
@@ -783,7 +783,7 @@ pub fn apply_network_tuning(
         return Ok(manifest);
     }
 
-    // Write backup manifest to disk BEFORE mutating any registry key.
+    // Write backup manifest to disk BEFORE mutating any registry key (applied=false until verified).
     let json = serde_json::to_string_pretty(&manifest)?;
     fs::write(backup_path, json)?;
 
@@ -818,26 +818,67 @@ pub fn apply_network_tuning(
         )?;
     }
 
-    for iface in &manifest.original_interfaces {
-        let subkey = format!(r"{TCPIP_INTERFACES_KEY}\{}", iface.interface_guid);
-        let if_key =
-            OwnedRegKey::open(HKEY_LOCAL_MACHINE, &subkey, KEY_READ | KEY_SET_VALUE).map_err(
-                |code| {
-                    if code == ERROR_ACCESS_DENIED {
+    if !manifest.original_interfaces.is_empty() {
+        let if_root =
+            OwnedRegKey::open(HKEY_LOCAL_MACHINE, TCPIP_INTERFACES_KEY, KEY_READ).map_err(
+                |code| NetError::Win32 {
+                    operation: "RegOpenKeyExW(Tcpip\\Interfaces)",
+                    code: code.0,
+                },
+            )?;
+
+        let mut applied_interfaces = 0usize;
+        let mut last_if_err: Option<NetError> = None;
+
+        for iface in &manifest.original_interfaces {
+            let if_key = match OwnedRegKey::open(
+                if_root.raw(),
+                &iface.interface_guid,
+                KEY_READ | KEY_SET_VALUE,
+            ) {
+                Ok(k) => k,
+                Err(code) => {
+                    last_if_err = Some(if code == ERROR_ACCESS_DENIED {
                         NetError::AccessDenied {
-                            operation: "RegOpenKeyExW(Tcpip\\Interfaces, KEY_SET_VALUE)",
+                            operation: "RegOpenKeyExW(Tcpip\\Interfaces\\<guid>, KEY_SET_VALUE)",
                         }
                     } else {
                         NetError::Win32 {
-                            operation: "RegOpenKeyExW(Tcpip\\Interfaces)",
+                            operation: "RegOpenKeyExW(Tcpip\\Interfaces\\<guid>)",
                             code: code.0,
                         }
-                    }
-                },
-            )?;
-        write_reg_dword(if_key.raw(), "TCPNoDelay", 1)?;
-        write_reg_dword(if_key.raw(), "TcpAckFrequency", 1)?;
+                    });
+                    continue;
+                }
+            };
+
+            if let Err(err) = write_reg_dword(if_key.raw(), "TCPNoDelay", 1) {
+                last_if_err = Some(err);
+                continue;
+            }
+            if let Err(err) = write_reg_dword(if_key.raw(), "TcpAckFrequency", 1) {
+                last_if_err = Some(err);
+                continue;
+            }
+
+            if read_reg_dword(if_key.raw(), "TCPNoDelay") == Some(1)
+                && read_reg_dword(if_key.raw(), "TcpAckFrequency") == Some(1)
+            {
+                applied_interfaces += 1;
+            }
+        }
+
+        if applied_interfaces == 0 {
+            return Err(last_if_err.unwrap_or(NetError::Win32 {
+                operation: "apply_network_tuning(readback verification failed on all interfaces)",
+                code: ERROR_ACCESS_DENIED.0,
+            }));
+        }
     }
+
+    manifest.applied = true;
+    let final_json = serde_json::to_string_pretty(&manifest)?;
+    fs::write(backup_path, final_json)?;
 
     Ok(manifest)
 }
@@ -899,21 +940,23 @@ pub fn restore_network_tuning(
         restored += 1;
     }
 
-    for iface in &manifest.original_interfaces {
-        let subkey = format!(r"{TCPIP_INTERFACES_KEY}\{}", iface.interface_guid);
-        let Ok(if_key) = OwnedRegKey::open(HKEY_LOCAL_MACHINE, &subkey, KEY_READ | KEY_SET_VALUE)
-        else {
-            continue;
-        };
-        match iface.tcp_no_delay {
-            Some(v) => write_reg_dword(if_key.raw(), "TCPNoDelay", v)?,
-            None => delete_reg_value(if_key.raw(), "TCPNoDelay")?,
+    if let Ok(if_root) = OwnedRegKey::open(HKEY_LOCAL_MACHINE, TCPIP_INTERFACES_KEY, KEY_READ) {
+        for iface in &manifest.original_interfaces {
+            let Ok(if_key) =
+                OwnedRegKey::open(if_root.raw(), &iface.interface_guid, KEY_READ | KEY_SET_VALUE)
+            else {
+                continue;
+            };
+            match iface.tcp_no_delay {
+                Some(v) => write_reg_dword(if_key.raw(), "TCPNoDelay", v)?,
+                None => delete_reg_value(if_key.raw(), "TCPNoDelay")?,
+            }
+            match iface.tcp_ack_frequency {
+                Some(v) => write_reg_dword(if_key.raw(), "TcpAckFrequency", v)?,
+                None => delete_reg_value(if_key.raw(), "TcpAckFrequency")?,
+            }
+            restored += 2;
         }
-        match iface.tcp_ack_frequency {
-            Some(v) => write_reg_dword(if_key.raw(), "TcpAckFrequency", v)?,
-            None => delete_reg_value(if_key.raw(), "TcpAckFrequency")?,
-        }
-        restored += 2;
     }
 
     Ok(NetRestoreReport {

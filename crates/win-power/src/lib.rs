@@ -29,7 +29,8 @@ use windows::Win32::System::Diagnostics::Etw::{
 use windows::Win32::System::Performance::QueryPerformanceFrequency;
 use windows::Win32::System::Power::{
     PowerDeleteScheme, PowerDuplicateScheme, PowerGetActiveScheme, PowerReadACValueIndex,
-    PowerReadFriendlyName, PowerSetActiveScheme, PowerWriteACValueIndex, PowerWriteFriendlyName,
+    PowerReadFriendlyName, PowerReadSettingAttributes, PowerReadValueMax, PowerSetActiveScheme,
+    PowerWriteACValueIndex, PowerWriteFriendlyName, PowerWriteSettingAttributes,
 };
 use windows::Win32::System::Registry::{
     HKEY, HKEY_LOCAL_MACHINE, KEY_READ, REG_BINARY, REG_DWORD, REG_EXPAND_SZ, REG_SZ,
@@ -673,22 +674,84 @@ pub fn apply_cloned_power_scheme(
         return Err(err);
     }
 
-    // 3. Apply AC-only tuning values to the cloned scheme (never touching IDLEDISABLE).
+    const POWER_SETTING_ATTRIB_HIDE: u32 = 1;
+
+    // 3. Write restore manifest BEFORE mutating/activating so recovery info is always safe on disk.
+    let mut manifest = PowerBackupManifest {
+        schema_version: 1,
+        created_unix_secs: unix_timestamp_secs(),
+        original_scheme_guid: format_guid(&original_guid),
+        original_scheme_name: original_name,
+        cloned_scheme_guid: Some(format_guid(&cloned_guid)),
+        cloned_scheme_name: CLONED_SCHEME_NAME.to_string(),
+        applied: false,
+        planned_changes: Vec::with_capacity(tunable_specs.len()),
+    };
+    fs::write(backup_path, serde_json::to_string_pretty(&manifest)?)?;
+
+    // 4. Apply AC-only tuning values to the cloned scheme (never touching IDLEDISABLE).
     let mut applied_changes = Vec::with_capacity(tunable_specs.len());
     for (name, sub, setting, target) in tunable_specs {
         let orig_val = read_ac_value_index(&original_guid, &sub, &setting)?;
+
+        // Clamp against OS-defined ValueMax if the setting exposes an upper range bound.
+        let mut effective_target = target;
+        let mut value_max: u32 = 0;
+        // SAFETY: `sub`, `setting`, and `value_max` are valid stack references.
+        let max_status = unsafe {
+            PowerReadValueMax(
+                HKEY::default(),
+                Some(&sub),
+                Some(&setting),
+                &mut value_max,
+            )
+        };
+        if max_status == ERROR_SUCCESS && value_max > 0 && effective_target > value_max {
+            effective_target = value_max;
+        }
+
         // SAFETY: All GUID pointers are valid stack/static references.
-        let write_status = unsafe {
+        let mut write_status = unsafe {
             PowerWriteACValueIndex(
                 HKEY::default(),
                 &cloned_guid,
                 Some(&sub),
                 Some(&setting),
-                target,
+                effective_target,
             )
         };
+
+        // Fallback: if write succeeded but read-back diverges (e.g. ATTRIB_HIDE on NVMe Idle Timeout),
+        // clear ATTRIB_HIDE and retry the write.
+        if write_status == ERROR_SUCCESS
+            && read_ac_value_index(&cloned_guid, &sub, &setting)? != Some(effective_target)
+        {
+            // SAFETY: `sub` and `setting` are valid stack references.
+            let attrs = unsafe { PowerReadSettingAttributes(Some(&sub), Some(&setting)) };
+            if (attrs & POWER_SETTING_ATTRIB_HIDE) != 0 {
+                // SAFETY: Clearing ATTRIB_HIDE (bit 0) only makes the setting visible/writable.
+                let _ = unsafe {
+                    PowerWriteSettingAttributes(
+                        Some(&sub),
+                        Some(&setting),
+                        attrs & !POWER_SETTING_ATTRIB_HIDE,
+                    )
+                };
+            }
+            // SAFETY: Retry write after clearing ATTRIB_HIDE.
+            write_status = unsafe {
+                PowerWriteACValueIndex(
+                    HKEY::default(),
+                    &cloned_guid,
+                    Some(&sub),
+                    Some(&setting),
+                    effective_target,
+                )
+            };
+        }
+
         let status_label = if write_status == ERROR_SUCCESS {
-            "applied".to_string()
+            "pending-verify".to_string()
         } else {
             format!("skipped (Win32 error {})", write_status.0)
         };
@@ -697,29 +760,83 @@ pub fn apply_cloned_power_scheme(
             subgroup_guid: format_guid(&sub),
             setting_guid: format_guid(&setting),
             original_ac_value: orig_val,
-            target_ac_value: target,
+            target_ac_value: effective_target,
             status: status_label,
         });
     }
 
-    // 4. Write backup manifest BEFORE activating the cloned scheme so restore info is safe on disk.
-    let manifest = PowerBackupManifest {
-        schema_version: 1,
-        created_unix_secs: unix_timestamp_secs(),
-        original_scheme_guid: format_guid(&original_guid),
-        original_scheme_name: original_name,
-        cloned_scheme_guid: Some(format_guid(&cloned_guid)),
-        cloned_scheme_name: CLONED_SCHEME_NAME.to_string(),
-        applied: true,
-        planned_changes: applied_changes,
-    };
-    let json = serde_json::to_string_pretty(&manifest)?;
-    fs::write(backup_path, json)?;
-
-    // 5. Activate the cloned scheme.
+    // 5. Activate the cloned scheme so PowerWriteACValueIndex changes are committed by umpo.
     // SAFETY: `cloned_guid` is a valid, freshly configured power scheme GUID.
     let act_status = unsafe { PowerSetActiveScheme(HKEY::default(), Some(&cloned_guid)) };
     check_win32("PowerSetActiveScheme", act_status)?;
+
+    // 6. Post-activation read-back verification (with fallback unhide+rewrite if umpo reverted a hidden setting).
+    let mut needs_reactivate = false;
+    for (entry, (_, sub, setting, _)) in applied_changes.iter_mut().zip(tunable_specs.iter()) {
+        if entry.status != "pending-verify" {
+            continue;
+        }
+        let mut actual = read_ac_value_index(&cloned_guid, sub, setting)?;
+        if actual != Some(entry.target_ac_value) {
+            // SAFETY: `sub` and `setting` are valid references from `tunable_specs`.
+            let attrs = unsafe { PowerReadSettingAttributes(Some(sub), Some(setting)) };
+            if (attrs & POWER_SETTING_ATTRIB_HIDE) != 0 {
+                // SAFETY: Clearing ATTRIB_HIDE (bit 0) allows umpo to persist the ACSettingIndex.
+                let _ = unsafe {
+                    PowerWriteSettingAttributes(
+                        Some(sub),
+                        Some(setting),
+                        attrs & !POWER_SETTING_ATTRIB_HIDE,
+                    )
+                };
+            }
+            // SAFETY: Re-apply AC value against the active cloned scheme.
+            let retry_status = unsafe {
+                PowerWriteACValueIndex(
+                    HKEY::default(),
+                    &cloned_guid,
+                    Some(sub),
+                    Some(setting),
+                    entry.target_ac_value,
+                )
+            };
+            if retry_status == ERROR_SUCCESS {
+                needs_reactivate = true;
+                actual = read_ac_value_index(&cloned_guid, sub, setting)?;
+            }
+        }
+        entry.status = if actual == Some(entry.target_ac_value) {
+            "applied".to_string()
+        } else {
+            format!(
+                "mismatch (readback={actual:?}, target={})",
+                entry.target_ac_value
+            )
+        };
+    }
+
+    if needs_reactivate {
+        // SAFETY: Re-commit active scheme after any post-activation fallback write.
+        let react_status = unsafe { PowerSetActiveScheme(HKEY::default(), Some(&cloned_guid)) };
+        check_win32("PowerSetActiveScheme", react_status)?;
+        for (entry, (_, sub, setting, _)) in applied_changes.iter_mut().zip(tunable_specs.iter()) {
+            if entry.status == "applied" || entry.status.starts_with("mismatch") {
+                let actual = read_ac_value_index(&cloned_guid, sub, setting)?;
+                entry.status = if actual == Some(entry.target_ac_value) {
+                    "applied".to_string()
+                } else {
+                    format!(
+                        "mismatch (readback={actual:?}, target={})",
+                        entry.target_ac_value
+                    )
+                };
+            }
+        }
+    }
+
+    manifest.applied = true;
+    manifest.planned_changes = applied_changes;
+    fs::write(backup_path, serde_json::to_string_pretty(&manifest)?)?;
 
     Ok(manifest)
 }

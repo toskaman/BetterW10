@@ -16,8 +16,8 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Security::PSECURITY_DESCRIPTOR;
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_FLAGS_AND_ATTRIBUTES, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
-    FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    CreateFileW, FILE_FLAGS_AND_ATTRIBUTES, FILE_READ_ATTRIBUTES, FILE_READ_DATA,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
 use windows::Win32::Storage::Vhd::{
     CreateVirtualDisk, CREATE_VIRTUAL_DISK_FLAG_NONE, CREATE_VIRTUAL_DISK_PARAMETERS,
@@ -245,12 +245,18 @@ pub struct FullIoAudit {
     pub projected_fs: ProjectedFsProbe,
 }
 
+/// Bit 31 flag required by Windows 10 1803+ for `NtfsDisableLastAccessUpdate` persistence across reboots.
+pub const NTFS_LAST_ACCESS_WIN10_FLAG: u32 = 0x8000_0000;
+
+/// User-managed disabled value for `NtfsDisableLastAccessUpdate` (`fsutil behavior set disablelastaccess 1`).
+pub const NTFS_LAST_ACCESS_USER_DISABLED: u32 = NTFS_LAST_ACCESS_WIN10_FLAG | 1;
+
 /// Target DWORD values to apply to `HKLM\SYSTEM\CurrentControlSet\Control\FileSystem`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NtfsTuningTargets {
     /// Target value for `NtfsDisable8dot3NameCreation` (e.g., `2` = per-volume, `1` = disabled globally).
     pub disable_8dot3_name_creation: Option<u32>,
-    /// Target value for `NtfsDisableLastAccessUpdate` (e.g., `1` = user-managed disabled).
+    /// Target value for `NtfsDisableLastAccessUpdate` (e.g., `0x8000_0001` = user-managed disabled on Windows 10 1803+).
     pub disable_last_access_update: Option<u32>,
     /// Target value for `NtfsMftZoneReservation` (`1..=4`; `2` reserves ~25% of volume).
     pub mft_zone_reservation: Option<u32>,
@@ -260,7 +266,7 @@ impl Default for NtfsTuningTargets {
     fn default() -> Self {
         Self {
             disable_8dot3_name_creation: Some(2),
-            disable_last_access_update: Some(1),
+            disable_last_access_update: Some(NTFS_LAST_ACCESS_USER_DISABLED),
             mft_zone_reservation: Some(2),
         }
     }
@@ -544,11 +550,14 @@ pub fn audit_ntfs_volume(drive_letter: char) -> Result<NtfsVolumeAudit, IoBoostE
     let volume_path = format!(r"\\.\{upper}:");
     let path_w = to_wide_null(&volume_path);
 
-    // SAFETY: `path_w` is nul-terminated UTF-16; opening a volume handle read-only with full sharing.
+    // SAFETY: `path_w` is nul-terminated UTF-16; `FILE_READ_DATA` (not just `FILE_READ_ATTRIBUTES`)
+    // is required so `IopParseDevice` routes the handle through the mounted `ntfs.sys` VPB
+    // instead of the raw `volmgr.sys` device object (which returns `ERROR_INVALID_FUNCTION` /
+    // `0x80070001` on `FSCTL_GET_NTFS_VOLUME_DATA`).
     let opened = unsafe {
         CreateFileW(
             PCWSTR(path_w.as_ptr()),
-            FILE_READ_ATTRIBUTES.0,
+            (FILE_READ_DATA | FILE_READ_ATTRIBUTES).0,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             None,
             OPEN_EXISTING,
@@ -671,12 +680,29 @@ pub fn audit_filesystem_registry() -> Result<FilesystemRegistryAudit, IoBoostErr
     }
 
     match disable_last_access {
+        Some(val) if (val & NTFS_LAST_ACCESS_WIN10_FLAG) == 0 => {
+            notes.push(format!(
+                "Legacy NtfsDisableLastAccessUpdate value (0x{val:X}) lacks bit 31 (0x80000000); Windows 10 1803+ resets it to System Managed on reboot."
+            ));
+        }
         Some(val) if (val & 1) == 1 => {
-            notes.push(format!("Last-access timestamp updates are disabled (0x{val:X})."));
+            let scope = if (val & 2) != 0 {
+                "System Managed"
+            } else {
+                "User Managed"
+            };
+            notes.push(format!(
+                "Last-access timestamp updates are disabled ({scope}, 0x{val:X})."
+            ));
         }
         Some(val) => {
+            let scope = if (val & 2) != 0 {
+                "System Managed"
+            } else {
+                "User Managed"
+            };
             notes.push(format!(
-                "Last-access timestamp updates are enabled (0x{val:X}); disabling avoids extra metadata writes."
+                "Last-access timestamp updates are enabled ({scope}, 0x{val:X}); set 0x80000001 (User Managed, Disabled) to persist across reboots."
             ));
         }
         None => notes.push("NtfsDisableLastAccessUpdate is unset (Windows 10 defaults to system-managed).".to_owned()),
@@ -789,10 +815,21 @@ pub fn apply_ntfs_tuning(
         });
     }
     if let Some(target) = targets.disable_last_access_update {
+        // Windows 10 1803+ requires bit 31 (0x8000_0000) to persist across reboots;
+        // legacy values 0..=3 without bit 31 are overwritten back to 0x8000_0002 at boot.
+        let normalized = match target {
+            0..=3 => target | NTFS_LAST_ACCESS_WIN10_FLAG,
+            0x8000_0000..=0x8000_0003 => target,
+            other => {
+                return Err(IoBoostError::InvalidArgument(format!(
+                    "NtfsDisableLastAccessUpdate must be 0..=3 or 0x80000000..=0x80000003, got 0x{other:X}"
+                )));
+            }
+        };
         entries.push(RegistryBackupEntry {
             value_name: "NtfsDisableLastAccessUpdate".to_owned(),
             previous_value: current.ntfs_disable_last_access_update,
-            target_value: target,
+            target_value: normalized,
         });
     }
     if let Some(target) = targets.mft_zone_reservation {
