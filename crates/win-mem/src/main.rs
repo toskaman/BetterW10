@@ -16,7 +16,7 @@ use windows::Win32::System::Console::{
 use win_mem::{
     query_memory_pressure, query_system_performance, IdleTrimPolicy, IdleTrimmer, MemError,
     PagefileGuard, StandbyPurgeController, StandbyPurgePolicy, SystemMemoryListCommand,
-    WorkingSetGuard,
+    WorkingSetGuard, DEFAULT_IDLE_TRIM_CYCLE_COOLDOWN,
 };
 
 static PROTECT_STOP_FLAG: AtomicBool = AtomicBool::new(false);
@@ -101,6 +101,12 @@ enum Command {
         /// Skip idle working-set trimming when tick PageReadCount delta exceeds this threshold
         #[arg(long, default_value_t = 200)]
         trim_max_hard_faults: u32,
+        /// Maximum working-set MiB reclaimed per idle-trim cycle (0 disables the cap)
+        #[arg(long, default_value_t = 512)]
+        trim_max_mb: u64,
+        /// Minimum cooldown in seconds between effective idle-trim cycles (>= 30s)
+        #[arg(long, default_value_t = 30)]
+        trim_cooldown_secs: u64,
         #[arg(long)]
         max_ticks: Option<u64>,
         #[arg(long)]
@@ -115,6 +121,9 @@ enum Command {
         /// Skip trimming when system PageReadCount delta exceeds this threshold during sampling
         #[arg(long, default_value_t = 200)]
         max_hard_faults: u32,
+        /// Maximum working-set MiB reclaimed in this invocation (0 disables the cap)
+        #[arg(long, default_value_t = 512)]
+        max_reclaim_mb: u64,
         #[arg(long)]
         dry_run: bool,
         #[arg(long)]
@@ -281,6 +290,8 @@ fn main() -> ExitCode {
             trim_idle_ws,
             trim_min_ws_mb,
             trim_max_hard_faults,
+            trim_max_mb,
+            trim_cooldown_secs,
             max_ticks,
             dry_run,
             json,
@@ -294,12 +305,16 @@ fn main() -> ExitCode {
                 dry_run,
             };
             let mut ctrl = StandbyPurgeController::new(policy).with_min_hard_faults(min_hard_faults);
+            let trim_cycle_cooldown =
+                Duration::from_secs(trim_cooldown_secs).max(DEFAULT_IDLE_TRIM_CYCLE_COOLDOWN);
             let mut idle_trimmer = trim_idle_ws.then(|| {
                 IdleTrimmer::new(IdleTrimPolicy {
                     min_ws_bytes: trim_min_ws_mb.saturating_mul(1024 * 1024),
                     max_hard_fault_delta: trim_max_hard_faults,
                     dry_run,
                 })
+                .with_max_bytes_per_call(trim_max_mb.saturating_mul(1024 * 1024))
+                .with_cycle_cooldown(trim_cycle_cooldown)
             });
             if min_hard_faults.is_some() || idle_trimmer.is_some() {
                 if let Ok(base) = query_system_performance() {
@@ -314,7 +329,7 @@ fn main() -> ExitCode {
             if let Some(trimmer) = idle_trimmer.as_mut() {
                 trimmer.seed_cpu_baseline();
             }
-            let idle_trim_interval = Duration::from_secs(30);
+            let idle_trim_interval = trim_cycle_cooldown;
             let mut last_idle_trim = Some(Instant::now());
             let mut prev_trim_fault_gated = false;
             let mut ticks = 0u64;
@@ -325,8 +340,9 @@ fn main() -> ExitCode {
                             if last_idle_trim
                                 .is_none_or(|prev| prev.elapsed() >= idle_trim_interval)
                             {
+                                let res = t.trim_if_safe().ok();
                                 last_idle_trim = Some(Instant::now());
-                                t.trim_if_safe().ok()
+                                res
                             } else {
                                 None
                             }
@@ -386,6 +402,7 @@ fn main() -> ExitCode {
         Command::TrimIdle {
             min_ws_mb,
             max_hard_faults,
+            max_reclaim_mb,
             dry_run,
             json,
         } => {
@@ -394,6 +411,7 @@ fn main() -> ExitCode {
                 max_hard_fault_delta: max_hard_faults,
                 dry_run,
             })
+            .with_max_bytes_per_call(max_reclaim_mb.saturating_mul(1024 * 1024))
             .with_max_idle_cpu_delta(Duration::from_millis(15));
             trimmer.seed_cpu_baseline();
             if let Ok(base) = query_system_performance() {

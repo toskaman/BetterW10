@@ -14,7 +14,7 @@
 //!   `SetConsoleCtrlHandler` shutdown.
 //! - Timer wakeup jitter micro-benchmark (`bench`).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
 use std::path::Path;
@@ -72,6 +72,75 @@ pub const CRITICAL_OS_EXECUTABLES: &[&str] = &[
     "svchost.exe",
     "dwm.exe",
     "explorer.exe",
+];
+
+/// Raw Win32 `IDLE_PRIORITY_CLASS` value (`0x0000_0040`).
+const IDLE_PRIORITY_CLASS_RAW: u32 = 0x0000_0040;
+
+/// Executables exempt from automatic background throttling (`--throttle-bg`) so interactive
+/// browsers, IDEs, AI agents, developer runtimes, VPN/network daemons, VMs/containers, and
+/// WinTurbo companion binaries are never starved or paged out.
+pub const BACKGROUND_THROTTLE_EXEMPT_EXES: &[&str] = &[
+    // WinTurbo suite
+    "win-bg.exe",
+    "win-guard.exe",
+    "win-mem.exe",
+    "win-ui-daemon.exe",
+    "ntfs-index.exe",
+    "win-scheduler.exe",
+    // Browsers & WebViews
+    "thorium.exe",
+    "chrome.exe",
+    "msedge.exe",
+    "msedgewebview2.exe",
+    "firefox.exe",
+    "brave.exe",
+    // IDEs, AI agents, shells & developer runtimes
+    "antigravity.exe",
+    "freebuff.exe",
+    "capy.exe",
+    "claude.exe",
+    "codex.exe",
+    "codex-windows-sandbox-service.exe",
+    "cursor.exe",
+    "code.exe",
+    "node.exe",
+    "python.exe",
+    "pythonw.exe",
+    "pwsh.exe",
+    "powershell.exe",
+    "cmd.exe",
+    "conhost.exe",
+    "openconsole.exe",
+    "windowsterminal.exe",
+    "cargo.exe",
+    "rustc.exe",
+    "rust-analyzer.exe",
+    "ollama.exe",
+    "ollama app.exe",
+    "lm studio.exe",
+    // Networking, VPN, containers & virtualization
+    "tailscaled.exe",
+    "tailscale-ipn.exe",
+    "docker.exe",
+    "com.docker.service",
+    "com.docker.backend.exe",
+    "wsl.exe",
+    "wslhost.exe",
+    "vmmem",
+    "vmmemwsl",
+    "parsecd.exe",
+];
+
+/// Executable name prefixes exempt from automatic background throttling (covers helper/worker
+/// binaries such as `docker*`, `com.docker.*`, `vmmem*`, `wsl*`, `tailscale*`, `ollama*`).
+pub const BACKGROUND_THROTTLE_EXEMPT_PREFIXES: &[&str] = &[
+    "docker",
+    "com.docker.",
+    "vmmem",
+    "wsl",
+    "tailscale",
+    "ollama",
 ];
 
 #[derive(Debug, Error)]
@@ -563,6 +632,46 @@ pub fn normalize_exe_name(raw: &str) -> String {
         .to_ascii_lowercase()
 }
 
+/// Returns `true` if `exe_name` is exempt from automatic background throttling (`--throttle-bg`).
+/// Covers empty/unknown names, [`CRITICAL_OS_EXECUTABLES`], [`BACKGROUND_THROTTLE_EXEMPT_EXES`],
+/// and [`BACKGROUND_THROTTLE_EXEMPT_PREFIXES`].
+pub fn is_background_throttle_exempt(exe_name: &str) -> bool {
+    let norm = normalize_exe_name(exe_name);
+    if norm.is_empty() {
+        return true;
+    }
+    if CRITICAL_OS_EXECUTABLES.contains(&norm.as_str()) {
+        return true;
+    }
+    if BACKGROUND_THROTTLE_EXEMPT_EXES.contains(&norm.as_str()) {
+        return true;
+    }
+    BACKGROUND_THROTTLE_EXEMPT_PREFIXES
+        .iter()
+        .any(|prefix| norm.starts_with(prefix))
+}
+
+/// Evaluates whether a process is eligible for automatic daemon background throttling.
+pub fn is_eligible_for_background_throttle(
+    pid: u32,
+    exe_name: &str,
+    policy: &SafelistPolicy,
+    boost_set: &HashSet<String>,
+    active_fg_pids: &HashSet<u32>,
+) -> bool {
+    if active_fg_pids.contains(&pid) {
+        return false;
+    }
+    if policy.is_system_pid(pid) || policy.is_protected_exe_name(exe_name) {
+        return false;
+    }
+    if is_background_throttle_exempt(exe_name) {
+        return false;
+    }
+    let norm = normalize_exe_name(exe_name);
+    !boost_set.contains(&norm)
+}
+
 /// Queries the executable basename (e.g. `"notepad.exe"`) for `pid` using `QueryFullProcessImageNameW`.
 pub fn query_process_name(pid: u32) -> Option<String> {
     if pid == 0 || pid == 4 {
@@ -608,8 +717,16 @@ pub struct ProcessSnapshot {
     pub exe_name: String,
 }
 
-/// Enumerates active processes via `CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)`.
-pub fn enumerate_processes() -> SchedulerResult<Vec<ProcessSnapshot>> {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProcessTreeEntry {
+    pub pid: u32,
+    pub parent_pid: u32,
+    pub exe_name: String,
+}
+
+/// Enumerates active processes with parent PIDs (`th32ParentProcessID`) via
+/// `CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)`.
+pub fn enumerate_process_tree() -> SchedulerResult<Vec<ProcessTreeEntry>> {
     // SAFETY: `TH32CS_SNAPPROCESS` with pid=0 snapshots all processes on the system.
     let raw = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }?;
     let snap = OwnedHandle::from_raw_checked(raw, "CreateToolhelp32Snapshot")?;
@@ -630,8 +747,9 @@ pub fn enumerate_processes() -> SchedulerResult<Vec<ProcessSnapshot>> {
             .position(|&c| c == 0)
             .unwrap_or(entry.szExeFile.len());
         let exe_name = String::from_utf16_lossy(&entry.szExeFile[..nul_pos]);
-        out.push(ProcessSnapshot {
+        out.push(ProcessTreeEntry {
             pid: entry.th32ProcessID,
+            parent_pid: entry.th32ParentProcessID,
             exe_name,
         });
 
@@ -641,6 +759,85 @@ pub fn enumerate_processes() -> SchedulerResult<Vec<ProcessSnapshot>> {
         }
     }
     Ok(out)
+}
+
+/// Enumerates active processes via `CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)`.
+pub fn enumerate_processes() -> SchedulerResult<Vec<ProcessSnapshot>> {
+    Ok(enumerate_process_tree()?
+        .into_iter()
+        .map(|p| ProcessSnapshot {
+            pid: p.pid,
+            exe_name: p.exe_name,
+        })
+        .collect())
+}
+
+/// Collects all PIDs belonging to the foreground application's process group:
+/// - `root_pid` itself (owner of the active `HWND`),
+/// - all sibling/ancestor processes sharing the same normalized executable name (for
+///   multi-process Electron/Chromium/AI apps), and
+/// - all descendant processes reachable via `parent_pid` (`th32ParentProcessID`), such as
+///   renderers, GPU workers, MCP servers, and child runtimes (`node.exe`, `python.exe`, etc.).
+///
+/// Critical OS shell hosts (e.g. `explorer.exe`) return only `{root_pid}` so focusing the
+/// desktop/taskbar does not pull unrelated user applications into the foreground group.
+pub fn collect_foreground_process_group(
+    root_pid: u32,
+    procs: &[ProcessTreeEntry],
+) -> HashSet<u32> {
+    let mut group = HashSet::new();
+    if root_pid == 0 || root_pid == 4 {
+        return group;
+    }
+    group.insert(root_pid);
+
+    let mut children_by_parent: HashMap<u32, Vec<u32>> = HashMap::with_capacity(procs.len());
+    let mut root_exe: Option<String> = None;
+
+    for p in procs {
+        if p.pid == root_pid {
+            let norm = normalize_exe_name(&p.exe_name);
+            if !norm.is_empty() {
+                root_exe = Some(norm);
+            }
+        }
+        if p.pid != 0 && p.pid != 4 && p.parent_pid != 0 && p.parent_pid != p.pid {
+            children_by_parent
+                .entry(p.parent_pid)
+                .or_default()
+                .push(p.pid);
+        }
+    }
+
+    let mut queue = VecDeque::new();
+    queue.push_back(root_pid);
+
+    if let Some(ref target_exe) = root_exe {
+        if CRITICAL_OS_EXECUTABLES.contains(&target_exe.as_str()) {
+            return group;
+        }
+        for p in procs {
+            if p.pid != 0
+                && p.pid != 4
+                && normalize_exe_name(&p.exe_name) == *target_exe
+                && group.insert(p.pid)
+            {
+                queue.push_back(p.pid);
+            }
+        }
+    }
+
+    while let Some(curr) = queue.pop_front() {
+        if let Some(children) = children_by_parent.get(&curr) {
+            for &child_pid in children {
+                if group.insert(child_pid) {
+                    queue.push_back(child_pid);
+                }
+            }
+        }
+    }
+
+    group
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -903,6 +1100,87 @@ impl EcoQosController {
         )
     }
 
+    /// Unthrottles a companion process (descendant or same-executable sibling of the active
+    /// foreground window): applies `HighQos`, restores `IoPriorityHint::Normal` +
+    /// `MemoryPriority::Normal`, and lifts `BelowNormal`/`Idle` CPU priority back to `Normal`
+    /// without pushing normal/high workers above their natural CPU priority.
+    pub fn unthrottle_foreground_companion(&mut self, pid: u32) -> SchedulerResult<bool> {
+        if self.policy.is_system_pid(pid) {
+            return Ok(false);
+        }
+
+        if let Some(entry) = self.managed.get_mut(&pid) {
+            if entry.current_mode != PowerThrottleMode::HighQos {
+                apply_power_throttling(entry.handle.raw(), PowerThrottleMode::HighQos)?;
+                entry.current_mode = PowerThrottleMode::HighQos;
+            }
+            if entry.priority_modified {
+                let target = match entry.original_priority {
+                    Some(orig)
+                        if orig.0 != BELOW_NORMAL_PRIORITY_CLASS.0
+                            && orig.0 != IDLE_PRIORITY_CLASS_RAW =>
+                    {
+                        orig
+                    }
+                    _ => NORMAL_PRIORITY_CLASS,
+                };
+                // SAFETY: `entry.handle` was opened with `PROCESS_SET_INFORMATION`.
+                if unsafe { SetPriorityClass(entry.handle.raw(), target) }.is_ok()
+                    && entry.original_priority == Some(target)
+                {
+                    entry.priority_modified = false;
+                }
+            }
+            if set_process_io_priority(entry.handle.raw(), IoPriorityHint::Normal).is_ok()
+                && entry.original_io_priority != Some(IoPriorityHint::Normal)
+            {
+                entry.io_priority_modified = true;
+            }
+            if set_process_page_priority(entry.handle.raw(), MemoryPriority::Normal).is_ok()
+                && entry.original_page_priority != Some(MemoryPriority::Normal)
+            {
+                entry.page_priority_modified = true;
+            }
+            return Ok(true);
+        }
+
+        let target_prio = match query_process_priority_class(pid) {
+            Some(raw)
+                if raw == BELOW_NORMAL_PRIORITY_CLASS.0 || raw == IDLE_PRIORITY_CLASS_RAW =>
+            {
+                Some(PriorityLevel::Normal)
+            }
+            _ => None,
+        };
+
+        self.apply_process_state(
+            pid,
+            PowerThrottleMode::HighQos,
+            target_prio,
+            Some(IoPriorityHint::Normal),
+            Some(MemoryPriority::Normal),
+        )
+    }
+
+    /// Boosts `root_pid` with `priority` and unthrottles/restores all descendants and
+    /// same-executable siblings present in `procs`. Returns the resolved foreground PID group.
+    pub fn apply_foreground_boost_tree(
+        &mut self,
+        root_pid: u32,
+        priority: PriorityLevel,
+        procs: &[ProcessTreeEntry],
+    ) -> SchedulerResult<HashSet<u32>> {
+        let group = collect_foreground_process_group(root_pid, procs);
+        if self.apply_foreground_boost(root_pid, priority)? {
+            for &pid in &group {
+                if pid != root_pid {
+                    let _ = self.unthrottle_foreground_companion(pid);
+                }
+            }
+        }
+        Ok(group)
+    }
+
     /// Throttles (`EcoQos`), demotes I/O + Page priorities to `VeryLow`, and optionally lowers
     /// CPU priority (`BELOW_NORMAL_PRIORITY_CLASS`) of a background PID.
     /// Returns `Ok(false)` if the PID is protected/safelisted/PPL (skipped cleanly).
@@ -911,13 +1189,28 @@ impl EcoQosController {
         pid: u32,
         demote_priority: bool,
     ) -> SchedulerResult<bool> {
+        self.apply_background_throttle_with_options(pid, demote_priority, true)
+    }
+
+    /// Throttles (`EcoQos`) and optionally lowers CPU priority (`BELOW_NORMAL_PRIORITY_CLASS`)
+    /// of a background PID. Only demotes I/O and Page priorities to `VeryLow` when
+    /// `aggressive_io_mem` is explicitly `true`.
+    /// Returns `Ok(false)` if the PID is protected/safelisted/PPL (skipped cleanly).
+    pub fn apply_background_throttle_with_options(
+        &mut self,
+        pid: u32,
+        demote_priority: bool,
+        aggressive_io_mem: bool,
+    ) -> SchedulerResult<bool> {
         let target_prio = demote_priority.then_some(PriorityLevel::BelowNormal);
+        let target_io = aggressive_io_mem.then_some(IoPriorityHint::VeryLow);
+        let target_page = aggressive_io_mem.then_some(MemoryPriority::VeryLow);
         self.apply_process_state(
             pid,
             PowerThrottleMode::EcoQos,
             target_prio,
-            Some(IoPriorityHint::VeryLow),
-            Some(MemoryPriority::VeryLow),
+            target_io,
+            target_page,
         )
     }
 
@@ -1187,8 +1480,12 @@ pub struct DaemonConfig {
     /// Optional explicit list of foreground executable names to boost (lowercased).
     /// When empty, any non-protected foreground process is unthrottled + boosted.
     pub boost_exes: Vec<String>,
-    /// Enable EcoQoS + `BELOW_NORMAL_PRIORITY_CLASS` throttling on safe background processes.
+    /// Enable EcoQoS + `BELOW_NORMAL_PRIORITY_CLASS` throttling on eligible non-exempt background processes.
     pub throttle_bg: bool,
+    /// Opt-in: also demote I/O priority and Memory/Page priority to `VeryLow` on throttled
+    /// background processes. Disabled (`false`) by default to prevent paging storms and I/O stalls.
+    #[serde(default)]
+    pub aggressive_io_mem: bool,
     /// Priority class applied to active boosted foreground processes.
     pub foreground_priority: PriorityLevel,
     /// Protected system exes explicitly approved by the user for management.
@@ -1203,6 +1500,7 @@ impl Default for DaemonConfig {
             timer_100ns: TIMER_RES_HALF_MS_100NS,
             boost_exes: Vec::new(),
             throttle_bg: false,
+            aggressive_io_mem: false,
             foreground_priority: PriorityLevel::High,
             allow_exes: Vec::new(),
             duration_secs: None,
@@ -1251,23 +1549,39 @@ pub fn run_foreground_daemon(config: &DaemonConfig) -> SchedulerResult<DaemonSta
 
     let start = Instant::now();
     let deadline = config.duration_secs.map(|s| start + Duration::from_secs(s));
-    let mut active_fg_pid: Option<u32> = None;
+    let mut active_fg_pids: HashSet<u32> = HashSet::new();
 
     // Seed initial foreground window state immediately on startup.
     if let Some(fg) = foreground_window_info() {
+        let procs = enumerate_process_tree().unwrap_or_default();
         process_foreground_change(
             &fg,
+            &procs,
             config,
             &boost_set,
             &mut controller,
             &mut timer_guard,
-            &mut active_fg_pid,
+            &mut active_fg_pids,
             &mut stats,
         );
-    }
-
-    if config.throttle_bg {
-        throttle_background_processes(active_fg_pid, &boost_set, &mut controller, &mut stats);
+        if config.throttle_bg {
+            throttle_background_processes_with_snapshot(
+                &procs,
+                &active_fg_pids,
+                config,
+                &boost_set,
+                &mut controller,
+                &mut stats,
+            );
+        }
+    } else if config.throttle_bg {
+        throttle_background_processes(
+            &active_fg_pids,
+            config,
+            &boost_set,
+            &mut controller,
+            &mut stats,
+        );
     }
 
     loop {
@@ -1311,18 +1625,22 @@ pub fn run_foreground_daemon(config: &DaemonConfig) -> SchedulerResult<DaemonSta
             let raw_hwnd = FG_EVENT_HWND.load(Ordering::Acquire);
             let hwnd = HWND(raw_hwnd as *mut c_void);
             if let Some(fg) = inspect_hwnd(hwnd).or_else(foreground_window_info) {
+                let procs = enumerate_process_tree().unwrap_or_default();
                 process_foreground_change(
                     &fg,
+                    &procs,
                     config,
                     &boost_set,
                     &mut controller,
                     &mut timer_guard,
-                    &mut active_fg_pid,
+                    &mut active_fg_pids,
                     &mut stats,
                 );
                 if config.throttle_bg {
-                    throttle_background_processes(
-                        active_fg_pid,
+                    throttle_background_processes_with_snapshot(
+                        &procs,
+                        &active_fg_pids,
+                        config,
                         &boost_set,
                         &mut controller,
                         &mut stats,
@@ -1339,24 +1657,61 @@ pub fn run_foreground_daemon(config: &DaemonConfig) -> SchedulerResult<DaemonSta
     Ok(stats)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn process_foreground_change(
     fg: &ForegroundWindowInfo,
+    procs: &[ProcessTreeEntry],
     config: &DaemonConfig,
     boost_set: &HashSet<String>,
     controller: &mut EcoQosController,
     timer_guard: &mut Option<TimerResolutionGuard>,
-    active_fg_pid: &mut Option<u32>,
+    active_fg_pids: &mut HashSet<u32>,
     stats: &mut DaemonStats,
 ) {
     stats.events_processed += 1;
 
-    if let Some(prev_pid) = *active_fg_pid {
-        if prev_pid != fg.pid {
-            if config.throttle_bg {
-                let _ = controller.apply_background_throttle(prev_pid, true);
-            } else {
-                let _ = controller.restore_pid(prev_pid);
+    let new_fg_pids = collect_foreground_process_group(fg.pid, procs);
+    let exe_by_pid: HashMap<u32, &str> = procs
+        .iter()
+        .map(|p| (p.pid, p.exe_name.as_str()))
+        .collect();
+
+    let outgoing: Vec<u32> = active_fg_pids
+        .iter()
+        .copied()
+        .filter(|pid| !new_fg_pids.contains(pid))
+        .collect();
+
+    for prev_pid in outgoing {
+        let prev_exe_fallback;
+        let prev_exe = if let Some(&name) = exe_by_pid.get(&prev_pid) {
+            name
+        } else {
+            prev_exe_fallback = query_process_name(prev_pid).unwrap_or_default();
+            prev_exe_fallback.as_str()
+        };
+
+        if config.throttle_bg
+            && is_eligible_for_background_throttle(
+                prev_pid,
+                prev_exe,
+                controller.policy(),
+                boost_set,
+                &new_fg_pids,
+            )
+        {
+            if controller
+                .apply_background_throttle_with_options(
+                    prev_pid,
+                    true,
+                    config.aggressive_io_mem,
+                )
+                .unwrap_or(false)
+            {
+                stats.bg_throttles_applied += 1;
             }
+        } else {
+            let _ = controller.restore_pid(prev_pid);
         }
     }
 
@@ -1379,10 +1734,16 @@ fn process_foreground_change(
             .unwrap_or(false)
         {
             stats.boosts_applied += 1;
-            *active_fg_pid = Some(fg.pid);
-        } else {
-            *active_fg_pid = None;
         }
+
+        // Unthrottle / restore all descendants and same-exe siblings of the foreground window.
+        for &companion_pid in &new_fg_pids {
+            if companion_pid != fg.pid {
+                let _ = controller.unthrottle_foreground_companion(companion_pid);
+            }
+        }
+
+        *active_fg_pids = new_fg_pids;
 
         if timer_guard.is_none() {
             if let Ok(guard) = TimerResolutionGuard::acquire(config.timer_100ns) {
@@ -1390,7 +1751,13 @@ fn process_foreground_change(
             }
         }
     } else {
-        *active_fg_pid = None;
+        // Restore any previously throttled process in the newly focused app's group and
+        // exclude the entire group from background throttling while focused.
+        for &fg_pid in &new_fg_pids {
+            let _ = controller.restore_pid(fg_pid);
+        }
+        *active_fg_pids = new_fg_pids;
+
         // Release high-res timer demand when foreground window is not a boosted target.
         if !boost_set.is_empty() {
             *timer_guard = None;
@@ -1399,29 +1766,215 @@ fn process_foreground_change(
 }
 
 fn throttle_background_processes(
-    active_fg_pid: Option<u32>,
+    active_fg_pids: &HashSet<u32>,
+    config: &DaemonConfig,
     boost_set: &HashSet<String>,
     controller: &mut EcoQosController,
     stats: &mut DaemonStats,
 ) {
-    let Ok(procs) = enumerate_processes() else {
+    let Ok(procs) = enumerate_process_tree() else {
         return;
     };
+    throttle_background_processes_with_snapshot(
+        &procs,
+        active_fg_pids,
+        config,
+        boost_set,
+        controller,
+        stats,
+    );
+}
+
+fn throttle_background_processes_with_snapshot(
+    procs: &[ProcessTreeEntry],
+    active_fg_pids: &HashSet<u32>,
+    config: &DaemonConfig,
+    boost_set: &HashSet<String>,
+    controller: &mut EcoQosController,
+    stats: &mut DaemonStats,
+) {
     for p in procs {
-        if Some(p.pid) == active_fg_pid {
-            continue;
-        }
-        let norm = normalize_exe_name(&p.exe_name);
-        if boost_set.contains(&norm) {
+        if !is_eligible_for_background_throttle(
+            p.pid,
+            &p.exe_name,
+            controller.policy(),
+            boost_set,
+            active_fg_pids,
+        ) {
             continue;
         }
         if controller
-            .apply_background_throttle(p.pid, true)
+            .apply_background_throttle_with_options(p.pid, true, config.aggressive_io_mem)
             .unwrap_or(false)
         {
             stats.bg_throttles_applied += 1;
         }
     }
+}
+
+// ============================================================================
+// Recovery Utility: Restore Demoted / Stuck User Processes (`restore-procs`)
+// ============================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RestoredProcessEntry {
+    pub pid: u32,
+    pub exe_name: String,
+    pub previous_priority: String,
+    pub cpu_restored: bool,
+    pub io_restored: bool,
+    pub memory_restored: bool,
+    pub power_throttling_restored: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RestoreProcessOutcome {
+    Restored(RestoredProcessEntry),
+    SkippedProtectedOrOs,
+    SkippedInaccessibleOrPpl,
+    SkippedAlreadyNormal,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RestoreProcsReport {
+    pub dry_run: bool,
+    pub scanned_processes: usize,
+    pub restored_count: usize,
+    pub skipped_protected_or_os: usize,
+    pub skipped_inaccessible_or_ppl: usize,
+    pub skipped_already_normal: usize,
+    pub restored: Vec<RestoredProcessEntry>,
+}
+
+/// Inspects a single PID and, if it is a non-OS, non-PPL user process left in
+/// `BELOW_NORMAL_PRIORITY_CLASS` / `IDLE_PRIORITY_CLASS` (or `VeryLow` I/O or Memory priority),
+/// restores `NORMAL_PRIORITY_CLASS`, `PowerThrottleMode::SystemDefault`, `IoPriorityHint::Normal`,
+/// and `MemoryPriority::Normal`.
+pub fn restore_process_if_demoted(
+    pid: u32,
+    exe_name_hint: Option<&str>,
+    policy: &SafelistPolicy,
+    dry_run: bool,
+) -> RestoreProcessOutcome {
+    if policy.is_system_pid(pid) {
+        return RestoreProcessOutcome::SkippedProtectedOrOs;
+    }
+    if let Some(hint) = exe_name_hint {
+        if policy.is_protected_exe_name(hint) {
+            return RestoreProcessOutcome::SkippedProtectedOrOs;
+        }
+    }
+
+    let resolved_name =
+        query_process_name(pid).or_else(|| exe_name_hint.map(ToString::to_string));
+    let Some(exe_name) = resolved_name else {
+        return RestoreProcessOutcome::SkippedInaccessibleOrPpl;
+    };
+    if policy.is_protected_exe_name(&exe_name) {
+        return RestoreProcessOutcome::SkippedProtectedOrOs;
+    }
+
+    let desired_access = if dry_run {
+        PROCESS_QUERY_LIMITED_INFORMATION
+    } else {
+        PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION
+    };
+
+    // SAFETY: `OpenProcess` with limited query / set information is safe for any PID.
+    let raw = match unsafe { OpenProcess(desired_access, false, pid) } {
+        Ok(h) => h,
+        Err(_) => return RestoreProcessOutcome::SkippedInaccessibleOrPpl,
+    };
+    let Ok(handle) = OwnedHandle::from_raw_checked(raw, "OpenProcess(restore_process)") else {
+        return RestoreProcessOutcome::SkippedInaccessibleOrPpl;
+    };
+
+    // Mandatory PPL check: never touch protected processes.
+    match is_process_protected_ppl(handle.raw()) {
+        Ok(false) => {}
+        Ok(true) | Err(_) => return RestoreProcessOutcome::SkippedInaccessibleOrPpl,
+    }
+
+    // SAFETY: `handle` has `PROCESS_QUERY_LIMITED_INFORMATION`.
+    let prio_raw = unsafe { GetPriorityClass(handle.raw()) };
+    if prio_raw == 0 {
+        return RestoreProcessOutcome::SkippedInaccessibleOrPpl;
+    }
+
+    let is_low_cpu =
+        prio_raw == BELOW_NORMAL_PRIORITY_CLASS.0 || prio_raw == IDLE_PRIORITY_CLASS_RAW;
+    let orig_io = get_process_io_priority(handle.raw()).ok();
+    let orig_page = get_process_page_priority(handle.raw()).ok();
+    let is_low_io = orig_io == Some(IoPriorityHint::VeryLow);
+    let is_low_page = orig_page == Some(MemoryPriority::VeryLow);
+
+    if !is_low_cpu && !is_low_io && !is_low_page {
+        return RestoreProcessOutcome::SkippedAlreadyNormal;
+    }
+
+    let (cpu_restored, power_throttling_restored, io_restored, memory_restored) = if dry_run {
+        (is_low_cpu, true, true, true)
+    } else {
+        let cpu = if is_low_cpu {
+            // SAFETY: `handle` has `PROCESS_SET_INFORMATION`.
+            unsafe { SetPriorityClass(handle.raw(), NORMAL_PRIORITY_CLASS) }.is_ok()
+        } else {
+            false
+        };
+        let power = apply_power_throttling(handle.raw(), PowerThrottleMode::SystemDefault).is_ok();
+        let io = set_process_io_priority(handle.raw(), IoPriorityHint::Normal).is_ok();
+        let mem = set_process_page_priority(handle.raw(), MemoryPriority::Normal).is_ok();
+        (cpu, power, io, mem)
+    };
+
+    RestoreProcessOutcome::Restored(RestoredProcessEntry {
+        pid,
+        exe_name,
+        previous_priority: format_priority_class(prio_raw).to_string(),
+        cpu_restored,
+        io_restored,
+        memory_restored,
+        power_throttling_restored,
+    })
+}
+
+/// Scans all active processes and cleanly restores `NORMAL_PRIORITY_CLASS`,
+/// `PowerThrottleMode::SystemDefault`, `IoPriorityHint::Normal`, and `MemoryPriority::Normal`
+/// on non-OS, non-PPL user processes left in `BelowNormal`/`Idle` (or `VeryLow` I/O/Memory).
+pub fn restore_throttled_processes(
+    policy: &SafelistPolicy,
+    dry_run: bool,
+) -> SchedulerResult<RestoreProcsReport> {
+    let procs = enumerate_process_tree()?;
+    let mut report = RestoreProcsReport {
+        dry_run,
+        scanned_processes: procs.len(),
+        restored_count: 0,
+        skipped_protected_or_os: 0,
+        skipped_inaccessible_or_ppl: 0,
+        skipped_already_normal: 0,
+        restored: Vec::new(),
+    };
+
+    for p in procs {
+        match restore_process_if_demoted(p.pid, Some(&p.exe_name), policy, dry_run) {
+            RestoreProcessOutcome::Restored(entry) => {
+                report.restored_count += 1;
+                report.restored.push(entry);
+            }
+            RestoreProcessOutcome::SkippedProtectedOrOs => {
+                report.skipped_protected_or_os += 1;
+            }
+            RestoreProcessOutcome::SkippedInaccessibleOrPpl => {
+                report.skipped_inaccessible_or_ppl += 1;
+            }
+            RestoreProcessOutcome::SkippedAlreadyNormal => {
+                report.skipped_already_normal += 1;
+            }
+        }
+    }
+
+    Ok(report)
 }
 
 // ============================================================================
@@ -1786,5 +2339,371 @@ mod tests {
             orig_page,
             "Page priority must restore to original value on Drop"
         );
+    }
+
+    #[test]
+    fn background_throttle_exemptions_cover_ai_browsers_vpn_vm_and_winturbo() {
+        let required_exempt = [
+            // WinTurbo
+            "win-bg.exe",
+            "win-guard.exe",
+            "win-mem.exe",
+            "win-ui-daemon.exe",
+            "ntfs-index.exe",
+            "win-scheduler.exe",
+            // Browsers
+            "thorium.exe",
+            "chrome.exe",
+            "msedge.exe",
+            "msedgewebview2.exe",
+            "firefox.exe",
+            "brave.exe",
+            // IDEs, AI agents, shells & runtimes
+            "antigravity.exe",
+            "freebuff.exe",
+            "capy.exe",
+            "claude.exe",
+            "codex.exe",
+            "codex-windows-sandbox-service.exe",
+            "cursor.exe",
+            "code.exe",
+            "node.exe",
+            "python.exe",
+            "pythonw.exe",
+            "pwsh.exe",
+            "powershell.exe",
+            "cmd.exe",
+            "conhost.exe",
+            "windowsterminal.exe",
+            "cargo.exe",
+            "rustc.exe",
+            "rust-analyzer.exe",
+            "ollama.exe",
+            "ollama app.exe",
+            "lm studio.exe",
+            // VPN / containers / VM
+            "tailscaled.exe",
+            "tailscale-ipn.exe",
+            "docker.exe",
+            "com.docker.service",
+            "com.docker.backend.exe",
+            "wsl.exe",
+            "wslhost.exe",
+            "vmmem",
+            "vmmemwsl",
+            "parsecd.exe",
+            // Dynamic prefix matches & full paths
+            r"C:\Program Files\Antigravity\Antigravity.EXE",
+            r"C:\Program Files\Docker\docker-buildx.exe",
+            "com.docker.build.exe",
+            "VmmemWSL",
+            "wslrelay.exe",
+            "tailscale.exe",
+            "ollama_llama_server.exe",
+        ];
+
+        let policy = SafelistPolicy::default();
+        let boost_set = HashSet::new();
+        let active_fg_pids = HashSet::new();
+
+        for exe in required_exempt {
+            assert!(
+                is_background_throttle_exempt(exe),
+                "{exe} must be exempt from background throttling"
+            );
+            assert!(
+                !is_eligible_for_background_throttle(
+                    4242,
+                    exe,
+                    &policy,
+                    &boost_set,
+                    &active_fg_pids
+                ),
+                "{exe} must not be eligible for background throttling"
+            );
+        }
+
+        // Ordinary non-exempt apps remain eligible when not in foreground or boost_set.
+        for normal_app in ["notepad.exe", "vlc.exe", "blender.exe"] {
+            assert!(!is_background_throttle_exempt(normal_app));
+            assert!(is_eligible_for_background_throttle(
+                4242,
+                normal_app,
+                &policy,
+                &boost_set,
+                &active_fg_pids
+            ));
+        }
+
+        // Foreground group PIDs and boost_set apps are always excluded from background throttling.
+        let mut fg_group = HashSet::new();
+        fg_group.insert(4242);
+        assert!(!is_eligible_for_background_throttle(
+            4242,
+            "vlc.exe",
+            &policy,
+            &boost_set,
+            &fg_group
+        ));
+
+        let mut custom_boost = HashSet::new();
+        custom_boost.insert("vlc.exe".to_string());
+        assert!(!is_eligible_for_background_throttle(
+            9999,
+            "VLC.EXE",
+            &policy,
+            &custom_boost,
+            &active_fg_pids
+        ));
+    }
+
+    #[test]
+    fn daemon_config_defaults_are_non_destructive() {
+        let cfg = DaemonConfig::default();
+        assert!(!cfg.throttle_bg);
+        assert!(!cfg.aggressive_io_mem);
+
+        // Missing `aggressive_io_mem` in serialized JSON must default to `false`.
+        let json = r#"{
+            "timer_100ns": 5000,
+            "boost_exes": [],
+            "throttle_bg": true,
+            "foreground_priority": "High",
+            "allow_exes": [],
+            "duration_secs": 1
+        }"#;
+        let parsed: DaemonConfig = serde_json::from_str(json).expect("deserialize DaemonConfig");
+        assert!(parsed.throttle_bg);
+        assert!(!parsed.aggressive_io_mem);
+    }
+
+    #[test]
+    fn safe_background_throttle_preserves_io_and_page_priority_by_default() {
+        let child = Command::new("cmd.exe")
+            .args(["/C", "ping -n 30 127.0.0.1 >nul"])
+            .spawn()
+            .expect("spawn harmless child");
+        let child_guard = ChildKiller(child);
+        let pid = child_guard.0.id();
+        std::thread::sleep(Duration::from_millis(80));
+
+        // SAFETY: Read-only observer handle on the spawned child process.
+        let raw_obs = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }
+            .expect("open child observer");
+        let obs = OwnedHandle::from_raw_checked(raw_obs, "child_obs").expect("checked handle");
+
+        let orig_prio = unsafe { GetPriorityClass(obs.raw()) };
+        let orig_io = get_process_io_priority(obs.raw()).expect("query orig io priority");
+        let orig_page = get_process_page_priority(obs.raw()).expect("query orig page priority");
+
+        {
+            let mut ctrl = EcoQosController::default();
+            let throttled = ctrl
+                .apply_background_throttle_with_options(pid, true, false)
+                .expect("safe background throttle");
+            assert!(throttled);
+
+            assert_eq!(
+                unsafe { GetPriorityClass(obs.raw()) },
+                BELOW_NORMAL_PRIORITY_CLASS.0,
+                "safe background throttle should demote CPU priority to BelowNormal"
+            );
+            assert_eq!(
+                get_process_io_priority(obs.raw()).expect("query io after safe throttle"),
+                orig_io,
+                "safe background throttle must not lower I/O priority when aggressive_io_mem is false"
+            );
+            assert_eq!(
+                get_process_page_priority(obs.raw()).expect("query page after safe throttle"),
+                orig_page,
+                "safe background throttle must not lower Page priority when aggressive_io_mem is false"
+            );
+        }
+
+        assert_eq!(
+            unsafe { GetPriorityClass(obs.raw()) },
+            orig_prio,
+            "CPU priority must restore cleanly on Drop"
+        );
+    }
+
+    #[test]
+    fn collect_foreground_process_group_includes_siblings_and_descendants_without_os_leak() {
+        let procs = vec![
+            ProcessTreeEntry {
+                pid: 10,
+                parent_pid: 4,
+                exe_name: "explorer.exe".to_string(),
+            },
+            ProcessTreeEntry {
+                pid: 100,
+                parent_pid: 10,
+                exe_name: "Antigravity.exe".to_string(),
+            },
+            ProcessTreeEntry {
+                pid: 101,
+                parent_pid: 100,
+                exe_name: "Antigravity.exe".to_string(),
+            },
+            ProcessTreeEntry {
+                pid: 102,
+                parent_pid: 100,
+                exe_name: "Antigravity.exe".to_string(),
+            },
+            ProcessTreeEntry {
+                pid: 103,
+                parent_pid: 100,
+                exe_name: "node.exe".to_string(),
+            },
+            ProcessTreeEntry {
+                pid: 104,
+                parent_pid: 103,
+                exe_name: "python.exe".to_string(),
+            },
+            ProcessTreeEntry {
+                pid: 105,
+                parent_pid: 9999,
+                exe_name: "ANTIGRAVITY.EXE".to_string(),
+            },
+            ProcessTreeEntry {
+                pid: 106,
+                parent_pid: 105,
+                exe_name: "worker.exe".to_string(),
+            },
+            ProcessTreeEntry {
+                pid: 200,
+                parent_pid: 10,
+                exe_name: "vlc.exe".to_string(),
+            },
+            // Synthetic parent cycle to verify BFS terminates cleanly.
+            ProcessTreeEntry {
+                pid: 300,
+                parent_pid: 301,
+                exe_name: "cycle_a.exe".to_string(),
+            },
+            ProcessTreeEntry {
+                pid: 301,
+                parent_pid: 300,
+                exe_name: "cycle_b.exe".to_string(),
+            },
+        ];
+
+        // Focusing renderer PID 101 pulls in all Antigravity siblings plus node/python/worker descendants.
+        let fg_group = collect_foreground_process_group(101, &procs);
+        let expected: HashSet<u32> = [100, 101, 102, 103, 104, 105, 106].into_iter().collect();
+        assert_eq!(fg_group, expected);
+        assert!(!fg_group.contains(&10));
+        assert!(!fg_group.contains(&200));
+
+        // Focusing explorer.exe must not pull all desktop-launched user apps into its group.
+        let explorer_group = collect_foreground_process_group(10, &procs);
+        assert_eq!(explorer_group, HashSet::from([10]));
+
+        // Cycle resilience check.
+        let cycle_group = collect_foreground_process_group(300, &procs);
+        assert_eq!(cycle_group, HashSet::from([300, 301]));
+    }
+
+    #[test]
+    fn restore_process_if_demoted_recovers_stuck_process_and_skips_protected_or_normal() {
+        let policy = SafelistPolicy::default();
+        assert_eq!(
+            restore_process_if_demoted(0, None, &policy, false),
+            RestoreProcessOutcome::SkippedProtectedOrOs
+        );
+        assert_eq!(
+            restore_process_if_demoted(4, Some("System"), &policy, false),
+            RestoreProcessOutcome::SkippedProtectedOrOs
+        );
+        assert_eq!(
+            restore_process_if_demoted(std::process::id(), None, &policy, false),
+            RestoreProcessOutcome::SkippedProtectedOrOs
+        );
+        assert_eq!(
+            restore_process_if_demoted(99999, Some("csrss.exe"), &policy, false),
+            RestoreProcessOutcome::SkippedProtectedOrOs
+        );
+
+        let child = Command::new("cmd.exe")
+            .args(["/C", "ping -n 30 127.0.0.1 >nul"])
+            .spawn()
+            .expect("spawn harmless child");
+        let child_guard = ChildKiller(child);
+        let pid = child_guard.0.id();
+        std::thread::sleep(Duration::from_millis(80));
+
+        // SAFETY: Open handle to observe and simulate a forcibly-killed daemon leaving a child stuck.
+        let raw = unsafe {
+            OpenProcess(
+                PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION,
+                false,
+                pid,
+            )
+        }
+        .expect("open child process");
+        let handle = OwnedHandle::from_raw_checked(raw, "child_restore_test").expect("checked");
+
+        let init_prio = unsafe { GetPriorityClass(handle.raw()) };
+        let init_io = get_process_io_priority(handle.raw()).ok();
+        let init_page = get_process_page_priority(handle.raw()).ok();
+        if init_prio == NORMAL_PRIORITY_CLASS.0
+            && init_io != Some(IoPriorityHint::VeryLow)
+            && init_page != Some(MemoryPriority::VeryLow)
+        {
+            assert_eq!(
+                restore_process_if_demoted(pid, Some("cmd.exe"), &policy, false),
+                RestoreProcessOutcome::SkippedAlreadyNormal
+            );
+        }
+
+        // Simulate a stuck process left in BelowNormal + EcoQoS + VeryLow I/O + VeryLow Page.
+        apply_power_throttling(handle.raw(), PowerThrottleMode::EcoQos).expect("set ecoqos");
+        unsafe { SetPriorityClass(handle.raw(), BELOW_NORMAL_PRIORITY_CLASS) }
+            .expect("set below normal");
+        set_process_io_priority(handle.raw(), IoPriorityHint::VeryLow).expect("set low io");
+        set_process_page_priority(handle.raw(), MemoryPriority::VeryLow).expect("set low page");
+
+        // Dry-run detects the stuck process without modifying it.
+        match restore_process_if_demoted(pid, Some("cmd.exe"), &policy, true) {
+            RestoreProcessOutcome::Restored(entry) => {
+                assert_eq!(entry.pid, pid);
+                assert!(entry.cpu_restored);
+            }
+            other => panic!("expected dry-run Restored outcome, got {other:?}"),
+        }
+        assert_eq!(
+            unsafe { GetPriorityClass(handle.raw()) },
+            BELOW_NORMAL_PRIORITY_CLASS.0
+        );
+
+        // Actual restore recovers Normal CPU, Normal I/O, Normal Page, and SystemDefault EcoQoS.
+        match restore_process_if_demoted(pid, Some("cmd.exe"), &policy, false) {
+            RestoreProcessOutcome::Restored(entry) => {
+                assert_eq!(entry.pid, pid);
+                assert!(entry.cpu_restored);
+                assert!(entry.power_throttling_restored);
+                assert!(entry.io_restored);
+                assert!(entry.memory_restored);
+            }
+            other => panic!("expected Restored outcome, got {other:?}"),
+        }
+
+        assert_eq!(
+            unsafe { GetPriorityClass(handle.raw()) },
+            NORMAL_PRIORITY_CLASS.0
+        );
+        assert_eq!(
+            get_process_io_priority(handle.raw()).expect("query restored io"),
+            IoPriorityHint::Normal
+        );
+        assert_eq!(
+            get_process_page_priority(handle.raw()).expect("query restored page"),
+            MemoryPriority::Normal
+        );
+
+        // Full scan dry-run exercises process enumeration safely without mutating host apps.
+        let scan = restore_throttled_processes(&policy, true).expect("dry-run restore scan");
+        assert!(scan.dry_run);
+        assert!(scan.scanned_processes > 0);
     }
 }

@@ -3,8 +3,9 @@
 use clap::{Parser, Subcommand, ValueEnum};
 use mimalloc::MiMalloc;
 use win_scheduler::{
-    boost_or_restore_pid, collect_status, run_foreground_daemon, run_timer_jitter_bench,
-    DaemonConfig, PriorityLevel, SafelistPolicy, SchedulerResult, TIMER_RES_HALF_MS_100NS,
+    boost_or_restore_pid, collect_status, restore_throttled_processes, run_foreground_daemon,
+    run_timer_jitter_bench, DaemonConfig, PriorityLevel, SafelistPolicy, SchedulerResult,
+    TIMER_RES_HALF_MS_100NS,
 };
 
 #[global_allocator]
@@ -91,9 +92,13 @@ enum Commands {
         #[arg(long, value_delimiter = ',')]
         boost_exes: Vec<String>,
 
-        /// Apply EcoQoS + BELOW_NORMAL priority throttling to safe background processes
+        /// Apply EcoQoS + BELOW_NORMAL priority throttling to eligible non-exempt background processes
         #[arg(long)]
         throttle_bg: bool,
+
+        /// Opt-in: also demote I/O and Memory/Page priorities to VeryLow when throttling background processes
+        #[arg(long)]
+        aggressive_io_mem: bool,
 
         #[arg(long, value_enum, default_value_t = CliPriority::High)]
         priority: CliPriority,
@@ -105,6 +110,20 @@ enum Commands {
         /// Optional finite run duration in seconds (for safe testing)
         #[arg(long)]
         duration_secs: Option<u64>,
+
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Restore Normal CPU/I/O/Memory priorities and SystemDefault EcoQoS on user processes stuck in BelowNormal/Idle
+    RestoreProcs {
+        /// Comma-separated protected exe names explicitly approved by user
+        #[arg(long, value_delimiter = ',')]
+        allow_exes: Vec<String>,
+
+        /// Report affected processes without modifying them
+        #[arg(long)]
+        dry_run: bool,
 
         #[arg(long)]
         json: bool,
@@ -226,6 +245,7 @@ fn run(cli: Cli) -> SchedulerResult<()> {
             timer_us,
             boost_exes,
             throttle_bg,
+            aggressive_io_mem,
             priority,
             allow_exes,
             duration_secs,
@@ -236,6 +256,7 @@ fn run(cli: Cli) -> SchedulerResult<()> {
                 timer_100ns: effective_100ns,
                 boost_exes,
                 throttle_bg,
+                aggressive_io_mem,
                 foreground_priority: priority.into(),
                 allow_exes,
                 duration_secs,
@@ -256,6 +277,43 @@ fn run(cli: Cli) -> SchedulerResult<()> {
                     stats.bg_throttles_applied,
                     stats.restored_processes,
                 );
+            }
+        }
+        Commands::RestoreProcs {
+            allow_exes,
+            dry_run,
+            json,
+        } => {
+            let policy = SafelistPolicy::new(&allow_exes);
+            let report = restore_throttled_processes(&policy, dry_run)?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report)
+                        .map_err(|e| win_scheduler::SchedulerError::InvalidArgument(e.to_string()))?
+                );
+            } else {
+                println!(
+                    "Restore-procs ({}): scanned={} | restored={} | already_normal={} | skipped_os={} | skipped_ppl_or_denied={}",
+                    if report.dry_run { "dry-run" } else { "applied" },
+                    report.scanned_processes,
+                    report.restored_count,
+                    report.skipped_already_normal,
+                    report.skipped_protected_or_os,
+                    report.skipped_inaccessible_or_ppl,
+                );
+                for item in &report.restored {
+                    println!(
+                        "  pid={} exe={} prev_prio={} cpu={} ecoqos={} io={} mem={}",
+                        item.pid,
+                        item.exe_name,
+                        item.previous_priority,
+                        item.cpu_restored,
+                        item.power_throttling_restored,
+                        item.io_restored,
+                        item.memory_restored,
+                    );
+                }
             }
         }
     }

@@ -183,6 +183,78 @@ fn nt_query_system_information_fn() -> MemResult<NtQuerySystemInformationFn> {
         .map_err(|&symbol| MemError::SymbolMissing { symbol })
 }
 
+type NtQueryInformationProcessFn = unsafe extern "system" fn(
+    process_handle: HANDLE,
+    process_information_class: u32,
+    process_information: *mut c_void,
+    process_information_length: u32,
+    return_length: *mut u32,
+) -> i32;
+
+fn nt_query_information_process_fn() -> MemResult<NtQueryInformationProcessFn> {
+    static FN: OnceLock<Result<NtQueryInformationProcessFn, &'static str>> = OnceLock::new();
+    let res = FN.get_or_init(|| {
+        let dll = to_wide_null("ntdll.dll");
+        // SAFETY: `ntdll.dll` is permanently mapped in every Win32 process; `dll` is NUL-terminated.
+        let hmod = unsafe { GetModuleHandleW(PCWSTR(dll.as_ptr())) }.map_err(|_| "ntdll.dll")?;
+
+        // SAFETY: `hmod` is valid; symbol name is a NUL-terminated C-string literal.
+        let raw = unsafe {
+            GetProcAddress(
+                hmod,
+                PCSTR(c"NtQueryInformationProcess".as_ptr().cast::<u8>()),
+            )
+        }
+        .ok_or("NtQueryInformationProcess")?;
+
+        // SAFETY: Signature matches Windows NT `NtQueryInformationProcess(HANDLE, ULONG, PVOID, ULONG, PULONG) -> NTSTATUS`.
+        let func = unsafe {
+            std::mem::transmute::<unsafe extern "system" fn() -> isize, NtQueryInformationProcessFn>(
+                raw,
+            )
+        };
+        Ok(func)
+    });
+
+    res.as_ref()
+        .copied()
+        .map_err(|&symbol| MemError::SymbolMissing { symbol })
+}
+
+/// Windows NT `PROCESS_BASIC_INFORMATION` (class 0) layout across 32-bit and 64-bit ABIs.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+struct ProcessBasicInformation {
+    _exit_status: usize,
+    _peb_base_address: usize,
+    _affinity_mask: usize,
+    _base_priority: usize,
+    _unique_process_id: usize,
+    inherited_from_unique_process_id: usize,
+}
+
+const _: () = assert!(size_of::<ProcessBasicInformation>() == 6 * size_of::<usize>());
+
+fn query_parent_pid(handle: HANDLE) -> Option<u32> {
+    let func = nt_query_information_process_fn().ok()?;
+    let mut pbi = ProcessBasicInformation::default();
+    let mut ret_len = 0u32;
+    // SAFETY: `handle` holds `PROCESS_QUERY_LIMITED_INFORMATION`; `pbi` matches `PROCESS_BASIC_INFORMATION` (class 0).
+    let status = unsafe {
+        func(
+            handle,
+            0,
+            (&mut pbi as *mut ProcessBasicInformation).cast::<c_void>(),
+            size_of::<ProcessBasicInformation>() as u32,
+            &mut ret_len,
+        )
+    };
+    if status < 0 {
+        return None;
+    }
+    u32::try_from(pbi.inherited_from_unique_process_id).ok()
+}
+
 fn enable_privilege(privilege_name: &str) -> MemResult<()> {
     let mut raw_token = HANDLE::default();
     // SAFETY: `GetCurrentProcess` returns a valid pseudo-handle; `raw_token` receives the token handle.
@@ -822,6 +894,7 @@ impl Drop for WorkingSetGuard {
 
 /// Process image names that `IdleTrimmer` must NEVER trim.
 pub const IDLE_TRIM_BLOCKLIST: &[&str] = &[
+    // Core Windows & WinTurbo components
     "msmpeng.exe",
     "dwm.exe",
     "explorer.exe",
@@ -836,7 +909,78 @@ pub const IDLE_TRIM_BLOCKLIST: &[&str] = &[
     "win-ui-daemon.exe",
     "win-guard.exe",
     "win-scheduler.exe",
+    "win-bg.exe",
+    "win-mem.exe",
+    "win-cleaner.exe",
+    "win-telemetry.exe",
+    // Browsers & WebViews
+    "thorium.exe",
+    "chrome.exe",
+    "msedge.exe",
+    "msedgewebview2.exe",
+    "firefox.exe",
+    "brave.exe",
+    // IDEs, AI agents, shells & developer runtimes
+    "antigravity.exe",
+    "freebuff.exe",
+    "capy.exe",
+    "claude.exe",
+    "codex.exe",
+    "codex-windows-sandbox-service.exe",
+    "cursor.exe",
+    "code.exe",
+    "node.exe",
+    "python.exe",
+    "pythonw.exe",
+    "pwsh.exe",
+    "powershell.exe",
+    "cmd.exe",
+    "conhost.exe",
+    "windowsterminal.exe",
+    "cargo.exe",
+    "rustc.exe",
+    "rust-analyzer.exe",
+    "ollama.exe",
+    "ollama app.exe",
+    // Networking, VPN, VM & remote desktop
+    "tailscaled.exe",
+    "tailscale-ipn.exe",
+    "parsecd.exe",
+    "docker.exe",
+    "com.docker.service",
+    "com.docker.backend.exe",
+    "wsl.exe",
+    "wslhost.exe",
 ];
+
+/// Safe lowercase image-name prefixes that `IdleTrimmer` must NEVER trim.
+pub const IDLE_TRIM_BLOCKLIST_PREFIXES: &[&str] = &[
+    "win-",
+    "codex",
+    "claude",
+    "vmmem",
+    "wsl",
+    "docker",
+    "tailscale",
+];
+
+/// Returns `true` when `exe_name` matches a protected image name or safe prefix.
+pub fn is_idle_trim_blocklisted_name(exe_name: &str) -> bool {
+    let trimmed = exe_name.trim();
+    let base = trimmed
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(trimmed)
+        .trim();
+    if base.is_empty() {
+        return false;
+    }
+    let lower = base.to_ascii_lowercase();
+    IDLE_TRIM_BLOCKLIST.iter().any(|&b| b == lower)
+        || IDLE_TRIM_BLOCKLIST_PREFIXES
+            .iter()
+            .any(|&prefix| lower.starts_with(prefix))
+}
 
 /// Returns `true` when `pid` or `exe_name` must be skipped by `IdleTrimmer`.
 pub fn is_idle_trim_skipped(
@@ -848,11 +992,16 @@ pub fn is_idle_trim_skipped(
     if pid <= 4 || pid == self_pid || foreground_pid == Some(pid) {
         return true;
     }
-    let lower = exe_name.trim().to_ascii_lowercase();
-    if lower.is_empty() {
+    let trimmed = exe_name.trim();
+    let base = trimmed
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(trimmed)
+        .trim();
+    if base.is_empty() {
         return true;
     }
-    IDLE_TRIM_BLOCKLIST.iter().any(|&b| b == lower)
+    is_idle_trim_blocklisted_name(base)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -955,6 +1104,104 @@ fn query_process_basename(handle: HANDLE) -> Option<String> {
     }
 }
 
+fn query_pid_basename(pid: u32) -> Option<String> {
+    if pid <= 4 {
+        return None;
+    }
+    // SAFETY: Limited read-only open for foreground image basename inspection.
+    let raw_q = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+    // SAFETY: `raw_q` was returned by `OpenProcess`.
+    let qh = unsafe { OwnedHandle::from_raw(raw_q, "OpenProcess(fg_basename)") }.ok()?;
+    query_process_basename(qh.raw())
+}
+
+fn is_descendant_of_pid(pid: u32, ancestor_pid: u32, parent_pids: &HashMap<u32, u32>) -> bool {
+    if pid == ancestor_pid {
+        return true;
+    }
+    let max_hops = parent_pids.len().min(256);
+    let mut cur = pid;
+    for _ in 0..max_hops {
+        let Some(&parent) = parent_pids.get(&cur) else {
+            return false;
+        };
+        if parent == 0 || parent == cur {
+            return false;
+        }
+        if parent == ancestor_pid {
+            return true;
+        }
+        cur = parent;
+    }
+    false
+}
+
+/// Collects the foreground process family: `foreground_pid`, all peers sharing its executable
+/// basename (case-insensitive), and all direct or transitive descendants via `parent_pids`.
+fn collect_foreground_family_pids(
+    foreground_pid: Option<u32>,
+    foreground_exe_name: Option<&str>,
+    parent_pids: &HashMap<u32, u32>,
+    exe_names: &HashMap<u32, String>,
+) -> HashSet<u32> {
+    let mut protected = HashSet::new();
+    let Some(fg_pid) = foreground_pid else {
+        return protected;
+    };
+    protected.insert(fg_pid);
+
+    let fg_name_lower = foreground_exe_name
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+
+    if let Some(ref fg_name) = fg_name_lower {
+        for (&pid, name) in exe_names {
+            if name.trim().eq_ignore_ascii_case(fg_name) {
+                protected.insert(pid);
+            }
+        }
+    }
+
+    let max_hops = parent_pids.len().min(256);
+    let mut to_add = Vec::new();
+    for &pid in parent_pids.keys() {
+        if protected.contains(&pid) {
+            continue;
+        }
+        let mut cur = pid;
+        for _ in 0..max_hops {
+            let Some(&parent) = parent_pids.get(&cur) else {
+                break;
+            };
+            if parent == 0 || parent == cur {
+                break;
+            }
+            if parent == fg_pid || protected.contains(&parent) {
+                to_add.push(pid);
+                break;
+            }
+            cur = parent;
+        }
+    }
+    protected.extend(to_add);
+
+    protected
+}
+
+#[inline]
+fn exceeds_trim_byte_budget(
+    max_bytes_per_call: u64,
+    trimmed_count: usize,
+    bytes_reclaimed: u64,
+    candidate_ws_bytes: u64,
+) -> bool {
+    if max_bytes_per_call == 0 || trimmed_count == 0 {
+        return false;
+    }
+    bytes_reclaimed >= max_bytes_per_call
+        || bytes_reclaimed.saturating_add(candidate_ws_bytes) > max_bytes_per_call
+}
+
 /// Default physical RAM load percentage threshold (`>= 70%`) that enables `IdleTrimmer`.
 pub const DEFAULT_IDLE_TRIM_MEMORY_LOAD_PCT: u32 = 70;
 /// Default available physical RAM threshold (`< 4 GiB`) that enables `IdleTrimmer`.
@@ -963,6 +1210,10 @@ pub const DEFAULT_IDLE_TRIM_AVAIL_PHYS_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 pub const DEFAULT_IDLE_TRIM_PID_COOLDOWN: Duration = Duration::from_secs(600);
 /// Default maximum number of PIDs trimmed per `IdleTrimmer::trim_if_safe` invocation.
 pub const DEFAULT_IDLE_TRIM_MAX_PIDS_PER_CALL: usize = 3;
+/// Default maximum working-set bytes reclaimed per `IdleTrimmer::trim_if_safe` invocation (`512 MiB`).
+pub const DEFAULT_IDLE_TRIM_MAX_BYTES_PER_CALL: u64 = 512 * 1024 * 1024;
+/// Default minimum global cooldown between effective trim cycles when `bytes_reclaimed > 0` (`30s`).
+pub const DEFAULT_IDLE_TRIM_CYCLE_COOLDOWN: Duration = Duration::from_secs(30);
 /// Default maximum CPU time delta between two snapshots for a PID to be considered idle (`100ms`).
 pub const DEFAULT_IDLE_TRIM_MAX_CPU_DELTA: Duration = Duration::from_millis(100);
 /// Default minimum age of a prior CPU sample before a PID can be evaluated as idle (`1s`).
@@ -1031,11 +1282,14 @@ pub struct IdleTrimmer {
     trigger_avail_phys_bytes: u64,
     pid_cooldown: Duration,
     max_pids_per_call: usize,
+    max_bytes_per_call: u64,
+    min_cycle_cooldown: Duration,
     max_idle_cpu_delta_100ns: u64,
     min_cpu_sample_age: Duration,
     require_idle_cpu: bool,
     last_cpu_samples: HashMap<u32, ProcessCpuSample>,
     last_trimmed_at: HashMap<u32, (u64, Instant)>,
+    last_effective_trim_at: Option<Instant>,
 }
 
 impl IdleTrimmer {
@@ -1048,11 +1302,14 @@ impl IdleTrimmer {
             trigger_avail_phys_bytes: DEFAULT_IDLE_TRIM_AVAIL_PHYS_BYTES,
             pid_cooldown: DEFAULT_IDLE_TRIM_PID_COOLDOWN,
             max_pids_per_call: DEFAULT_IDLE_TRIM_MAX_PIDS_PER_CALL,
+            max_bytes_per_call: DEFAULT_IDLE_TRIM_MAX_BYTES_PER_CALL,
+            min_cycle_cooldown: DEFAULT_IDLE_TRIM_CYCLE_COOLDOWN,
             max_idle_cpu_delta_100ns: duration_to_100ns(DEFAULT_IDLE_TRIM_MAX_CPU_DELTA),
             min_cpu_sample_age: DEFAULT_IDLE_TRIM_MIN_CPU_SAMPLE_AGE,
             require_idle_cpu: true,
             last_cpu_samples: HashMap::new(),
             last_trimmed_at: HashMap::new(),
+            last_effective_trim_at: None,
         }
     }
 
@@ -1083,6 +1340,18 @@ impl IdleTrimmer {
     /// Configures the maximum number of PIDs trimmed per `trim_if_safe` invocation.
     pub fn with_max_pids_per_call(mut self, max_pids: usize) -> Self {
         self.max_pids_per_call = max_pids;
+        self
+    }
+
+    /// Configures the maximum reclaimed working-set byte budget per `trim_if_safe` call (`0` disables the cap).
+    pub fn with_max_bytes_per_call(mut self, max_bytes: u64) -> Self {
+        self.max_bytes_per_call = max_bytes;
+        self
+    }
+
+    /// Configures the minimum global cooldown between effective trim cycles (`bytes_reclaimed > 0`).
+    pub fn with_cycle_cooldown(mut self, cooldown: Duration) -> Self {
+        self.min_cycle_cooldown = cooldown;
         self
     }
 
@@ -1156,8 +1425,23 @@ impl IdleTrimmer {
         delta.is_some_and(|d| d.page_read_delta > self.policy.max_hard_fault_delta)
     }
 
-    /// Evaluates memory pressure, system hard-fault delta, per-PID CPU inactivity,
-    /// per-PID cooldown, and per-call budget before trimming eligible background non-PPL working sets.
+    /// Returns `true` when the global anti-burst cooldown after an effective trim is still active.
+    #[inline]
+    pub fn is_in_cycle_cooldown(&self) -> bool {
+        self.is_in_cycle_cooldown_at(Instant::now())
+    }
+
+    #[inline]
+    fn is_in_cycle_cooldown_at(&self, now: Instant) -> bool {
+        !self.min_cycle_cooldown.is_zero()
+            && self
+                .last_effective_trim_at
+                .is_some_and(|prev| now.saturating_duration_since(prev) < self.min_cycle_cooldown)
+    }
+
+    /// Evaluates memory pressure, system hard-fault delta, global anti-burst cooldown,
+    /// foreground process family protection, per-PID CPU inactivity, per-PID cooldown,
+    /// and per-call PID/byte budgets before trimming eligible background non-PPL working sets.
     pub fn trim_if_safe(&mut self) -> MemResult<IdleTrimReport> {
         let curr_perf = query_system_performance()?;
         let hard_fault_delta = self
@@ -1201,9 +1485,29 @@ impl IdleTrimmer {
             });
         }
 
+        let now = Instant::now();
+        if !self.policy.dry_run && self.is_in_cycle_cooldown_at(now) {
+            return Ok(IdleTrimReport {
+                dry_run: self.policy.dry_run,
+                hard_fault_gated: false,
+                hard_fault_delta,
+                foreground_pid,
+                scanned_pids: 0,
+                trimmed_count: 0,
+                skipped_protected: 0,
+                skipped_below_threshold: 0,
+                failed_count: 0,
+                bytes_reclaimed: 0,
+                candidates: Vec::new(),
+            });
+        }
+
         let pids = enumerate_pids()?;
         let self_pid = std::process::id();
-        let now = Instant::now();
+        let foreground_exe_name = foreground_pid.and_then(query_pid_basename);
+        let mut parent_pids: HashMap<u32, u32> = HashMap::with_capacity(pids.len());
+        let mut exe_names: HashMap<u32, String> = HashMap::with_capacity(pids.len());
+        let mut inspected: Vec<(u32, String, u64, u64, u64)> = Vec::new();
         let mut trimmed_count = 0usize;
         let mut skipped_protected = 0usize;
         let mut skipped_below_threshold = 0usize;
@@ -1218,7 +1522,7 @@ impl IdleTrimmer {
                 continue;
             }
 
-            // SAFETY: Limited query open for PPL + image name + memory + CPU time inspection.
+            // SAFETY: Limited query open for PPL + parent PID + image name + memory + CPU time inspection.
             let Ok(raw_q) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) })
             else {
                 skipped_protected += 1;
@@ -1231,12 +1535,22 @@ impl IdleTrimmer {
                 continue;
             };
 
+            // Record parent link and basename before early skips so intermediate processes in
+            // the foreground tree (e.g. small launchers or runtimes) preserve descendant chains.
+            if let Some(ppid) = query_parent_pid(qh.raw()) {
+                parent_pids.insert(pid, ppid);
+            }
+            let name = query_process_basename(qh.raw());
+            if let Some(ref basename) = name {
+                exe_names.insert(pid, basename.clone());
+            }
+
             if is_process_protected_ppl(qh.raw()).unwrap_or(true) {
                 skipped_protected += 1;
                 continue;
             }
 
-            let Some(name) = query_process_basename(qh.raw()) else {
+            let Some(name) = name else {
                 skipped_protected += 1;
                 continue;
             };
@@ -1265,6 +1579,22 @@ impl IdleTrimmer {
                 continue;
             };
             drop(qh);
+
+            inspected.push((pid, name, ws_before, creation_100ns, cpu_100ns));
+        }
+
+        let foreground_family = collect_foreground_family_pids(
+            foreground_pid,
+            foreground_exe_name.as_deref(),
+            &parent_pids,
+            &exe_names,
+        );
+
+        for (pid, name, ws_before, creation_100ns, cpu_100ns) in inspected {
+            if foreground_family.contains(&pid) {
+                skipped_protected += 1;
+                continue;
+            }
 
             let prev_sample = self.last_cpu_samples.get(&pid).copied();
             let should_refresh_sample = prev_sample.is_none_or(|prev| {
@@ -1329,6 +1659,21 @@ impl IdleTrimmer {
                 continue;
             }
 
+            if self.max_bytes_per_call > 0
+                && trimmed_count > 0
+                && bytes_reclaimed >= self.max_bytes_per_call
+            {
+                break;
+            }
+            if exceeds_trim_byte_budget(
+                self.max_bytes_per_call,
+                trimmed_count,
+                bytes_reclaimed,
+                ws_before,
+            ) {
+                continue;
+            }
+
             // SAFETY: Non-PPL, non-blocklisted idle background process; requires `PROCESS_SET_QUOTA` + limited query.
             let raw_trim = unsafe {
                 OpenProcess(
@@ -1356,7 +1701,7 @@ impl IdleTrimmer {
                 continue;
             };
 
-            // Re-verify process creation time (anti-PID-reuse TOCTOU) and foreground state right before trimming.
+            // Re-verify process creation time (anti-PID-reuse TOCTOU) and foreground family right before trimming.
             let Some((rechecked_creation_100ns, _)) = query_process_cpu_sample(th.raw()) else {
                 skipped_protected += 1;
                 candidates.push(IdleTrimCandidate {
@@ -1381,7 +1726,15 @@ impl IdleTrimmer {
                 });
                 continue;
             }
-            if foreground_process_id() == Some(pid) {
+            let current_fg = foreground_process_id();
+            let became_fg = current_fg == Some(pid)
+                || (current_fg != foreground_pid
+                    && current_fg.is_some_and(|new_fg| {
+                        query_pid_basename(new_fg)
+                            .is_some_and(|fg_name| fg_name.eq_ignore_ascii_case(&name))
+                            || is_descendant_of_pid(pid, new_fg, &parent_pids)
+                    }));
+            if became_fg {
                 skipped_protected += 1;
                 candidates.push(IdleTrimCandidate {
                     pid,
@@ -1432,6 +1785,10 @@ impl IdleTrimmer {
                     detail: Some(err.to_string()),
                 });
             }
+        }
+
+        if !self.policy.dry_run && bytes_reclaimed > 0 {
+            self.last_effective_trim_at = Some(Instant::now());
         }
 
         Ok(IdleTrimReport {
@@ -2348,6 +2705,188 @@ mod tests {
                 "candidates must be sorted by ws_before_bytes desc, then pid asc: {a:?} before {b:?}"
             );
         }
+    }
+
+    #[test]
+    fn idle_trimmer_blocklists_browsers_ides_ai_runtimes_and_vpn() {
+        let self_pid = 4242;
+        let fg_pid = Some(9001);
+
+        let protected_names = [
+            // Browsers
+            "thorium.exe",
+            "Chrome.EXE",
+            "msedge.exe",
+            "msedgewebview2.exe",
+            "firefox.exe",
+            "brave.exe",
+            // IDEs, AI agents & developer runtimes
+            "antigravity.exe",
+            "freebuff.exe",
+            "capy.exe",
+            "claude.exe",
+            "codex.exe",
+            "codex-windows-sandbox-service.exe",
+            "cursor.exe",
+            "Code.exe",
+            "node.exe",
+            "python.exe",
+            "pythonw.exe",
+            "pwsh.exe",
+            "powershell.exe",
+            "cmd.exe",
+            "conhost.exe",
+            "WindowsTerminal.exe",
+            "cargo.exe",
+            "rustc.exe",
+            "rust-analyzer.exe",
+            "ollama.exe",
+            "Ollama App.exe",
+            // VPN, VM, remote & WinTurbo
+            "tailscaled.exe",
+            "tailscale-ipn.exe",
+            "parsecd.exe",
+            "docker.exe",
+            "com.docker.service",
+            "com.docker.backend.exe",
+            "wsl.exe",
+            "wslhost.exe",
+            "win-bg.exe",
+            "win-mem.exe",
+            "win-cleaner.exe",
+            "win-telemetry.exe",
+            // Prefix matches
+            "win-custom-daemon.exe",
+            "codex-helper.exe",
+            "claude-desktop.exe",
+            "Vmmem",
+            "VmmemWSL",
+            "wslrelay.exe",
+            "docker-compose.exe",
+            "tailscale.exe",
+        ];
+
+        for name in protected_names {
+            assert!(
+                is_idle_trim_blocklisted_name(name),
+                "expected `{name}` to match blocklist helper"
+            );
+            assert!(
+                is_idle_trim_skipped(1234, self_pid, fg_pid, name),
+                "expected `{name}` to be skipped by idle trimmer"
+            );
+        }
+
+        // Full path handling in blocklist helper and skip check
+        assert!(is_idle_trim_blocklisted_name(
+            r"C:\Program Files\Google\Chrome\Application\chrome.exe"
+        ));
+        assert!(is_idle_trim_skipped(
+            1234,
+            self_pid,
+            fg_pid,
+            r"C:\Users\dev\.cargo\bin\rust-analyzer.exe"
+        ));
+
+        // Ordinary non-blocklisted processes remain eligible
+        for ordinary in ["notepad.exe", "calc.exe", "winword.exe", "mspaint.exe"] {
+            assert!(
+                !is_idle_trim_blocklisted_name(ordinary),
+                "expected `{ordinary}` not to be blocklisted"
+            );
+            assert!(
+                !is_idle_trim_skipped(1234, self_pid, fg_pid, ordinary),
+                "expected `{ordinary}` to remain eligible"
+            );
+        }
+    }
+
+    #[test]
+    fn idle_trimmer_protects_foreground_process_tree_and_same_exe_family() {
+        let mut parent_pids = HashMap::new();
+        let mut exe_names = HashMap::new();
+
+        // Foreground app root (100) + same-exe launcher (90) + sibling (101)
+        // + child worker (200) + grandchild MCP server (300) + launcher child (250)
+        parent_pids.insert(100, 90);
+        parent_pids.insert(101, 90);
+        parent_pids.insert(200, 100);
+        parent_pids.insert(300, 200);
+        parent_pids.insert(250, 90);
+        // Unrelated background app (400) and cyclic PID-reuse pair (500 <-> 501)
+        parent_pids.insert(400, 10);
+        parent_pids.insert(500, 501);
+        parent_pids.insert(501, 500);
+
+        exe_names.insert(90, "MyApp.exe".to_string());
+        exe_names.insert(100, "myapp.exe".to_string());
+        exe_names.insert(101, "MYAPP.EXE".to_string());
+        exe_names.insert(200, "worker.exe".to_string());
+        exe_names.insert(300, "mcp-bridge.exe".to_string());
+        exe_names.insert(250, "helper-tool.exe".to_string());
+        exe_names.insert(400, "unrelated.exe".to_string());
+
+        let family = collect_foreground_family_pids(
+            Some(100),
+            Some("myapp.exe"),
+            &parent_pids,
+            &exe_names,
+        );
+
+        for protected_pid in [90, 100, 101, 200, 250, 300] {
+            assert!(
+                family.contains(&protected_pid),
+                "expected PID {protected_pid} to be protected in foreground family"
+            );
+        }
+        assert!(!family.contains(&400));
+        assert!(!family.contains(&500));
+        assert!(!family.contains(&501));
+
+        assert!(is_descendant_of_pid(300, 100, &parent_pids));
+        assert!(!is_descendant_of_pid(400, 100, &parent_pids));
+        assert!(!is_descendant_of_pid(500, 100, &parent_pids));
+    }
+
+    #[test]
+    fn idle_trimmer_anti_burst_byte_budget_and_cycle_cooldown() {
+        let mib = 1024 * 1024;
+        assert_eq!(DEFAULT_IDLE_TRIM_MAX_BYTES_PER_CALL, 512 * mib);
+        assert_eq!(DEFAULT_IDLE_TRIM_CYCLE_COOLDOWN, Duration::from_secs(30));
+
+        // 1st process is allowed even if larger than the per-call byte budget.
+        assert!(!exceeds_trim_byte_budget(512 * mib, 0, 0, 700 * mib));
+        // Subsequent processes stop once budget is reached or would be exceeded.
+        assert!(exceeds_trim_byte_budget(512 * mib, 1, 512 * mib, 64 * mib));
+        assert!(exceeds_trim_byte_budget(512 * mib, 1, 300 * mib, 250 * mib));
+        assert!(!exceeds_trim_byte_budget(512 * mib, 1, 300 * mib, 200 * mib));
+        // 0 disables the byte cap.
+        assert!(!exceeds_trim_byte_budget(0, 2, 2048 * mib, 1024 * mib));
+
+        let now = Instant::now();
+        let mut trimmer = IdleTrimmer::new(IdleTrimPolicy {
+            min_ws_bytes: 32 * mib,
+            max_hard_fault_delta: u32::MAX,
+            dry_run: false,
+        })
+        .with_pressure_gate(false)
+        .with_max_bytes_per_call(256 * mib)
+        .with_cycle_cooldown(Duration::from_secs(45));
+
+        assert!(!trimmer.is_in_cycle_cooldown_at(now));
+        trimmer.last_effective_trim_at = Some(now);
+        assert!(trimmer.is_in_cycle_cooldown_at(now + Duration::from_secs(15)));
+        assert!(!trimmer.is_in_cycle_cooldown_at(now + Duration::from_secs(45)));
+
+        // Active global cycle cooldown must short-circuit live trim_if_safe without scanning PIDs.
+        let report = trimmer
+            .trim_if_safe()
+            .expect("cooldown-gated live trim_if_safe");
+        assert!(!report.dry_run);
+        assert!(!report.hard_fault_gated);
+        assert_eq!(report.scanned_pids, 0);
+        assert_eq!(report.trimmed_count, 0);
+        assert_eq!(report.bytes_reclaimed, 0);
     }
 
     #[test]

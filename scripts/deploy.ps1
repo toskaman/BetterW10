@@ -669,6 +669,30 @@ foreach ($requiredExe in $requiredExes) {
     }
 }
 
+if ([string]::IsNullOrWhiteSpace($SourceBinDir) -and -not [string]::IsNullOrWhiteSpace($PSScriptRoot)) {
+    $repoRoot = Split-Path -Parent $PSScriptRoot
+    if (-not [string]::IsNullOrWhiteSpace($repoRoot)) {
+        $repoTargetRelease = Join-Path $repoRoot "target\release"
+        if ((Test-Path -LiteralPath $repoTargetRelease) -and ((Normalize-PathEntry -Entry $repoTargetRelease) -ine (Normalize-PathEntry -Entry $resolvedBinDir))) {
+            $staleBins = New-Object 'System.Collections.Generic.List[string]'
+            $releaseExes = @(Get-ChildItem -LiteralPath $repoTargetRelease -Filter "*.exe" -File -ErrorAction SilentlyContinue)
+            foreach ($relExe in $releaseExes) {
+                $deployedExePath = Join-Path $resolvedBinDir $relExe.Name
+                if (Test-Path -LiteralPath $deployedExePath) {
+                    $deployedItem = Get-Item -LiteralPath $deployedExePath -ErrorAction SilentlyContinue
+                    if ($null -ne $deployedItem -and ($relExe.LastWriteTimeUtc - $deployedItem.LastWriteTimeUtc).TotalSeconds -gt 2) {
+                        $staleBins.Add("$($relExe.Name) (deployed=$($deployedItem.LastWriteTime.ToString('yyyy-MM-dd HH:mm:ss')), target\release=$($relExe.LastWriteTime.ToString('yyyy-MM-dd HH:mm:ss')))")
+                    }
+                }
+            }
+            if ($staleBins.Count -gt 0) {
+                $staleSummary = ($staleBins.ToArray()) -join "; "
+                Write-Warning "[STALE-BIN] $($staleBins.Count) binary(ies) in $resolvedBinDir are older than $($repoTargetRelease): $staleSummary. Re-run with -SourceBinDir `"$repoTargetRelease`" to avoid deploying stale binaries."
+            }
+        }
+    }
+}
+
 $optionalBackupEntries = New-Object 'System.Collections.Generic.List[object]'
 foreach ($optDaemon in $selectedOptionalDaemons) {
     $optionalBackupEntries.Add([ordered]@{

@@ -151,6 +151,235 @@ function Stop-WinTurboProcessGracefully {
     }
 }
 
+function Ensure-ProcessPriorityNativeType {
+    if (-not ([System.Management.Automation.PSTypeName]'WinTurbo.NativeProcPrio').Type) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+
+namespace WinTurbo
+{
+    [StructLayout(LayoutKind.Sequential)]
+    public struct PROCESS_POWER_THROTTLING_STATE
+    {
+        public uint Version;
+        public uint ControlMask;
+        public uint StateMask;
+    }
+
+    public static class NativeProcPrio
+    {
+        public const uint PROCESS_SET_INFORMATION = 0x0200;
+        public const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
+
+        public const uint NORMAL_PRIORITY_CLASS = 0x00000020;
+        public const uint IDLE_PRIORITY_CLASS = 0x00000040;
+        public const uint BELOW_NORMAL_PRIORITY_CLASS = 0x00004000;
+
+        public const int ProcessPowerThrottling = 4;
+        public const uint PROCESS_POWER_THROTTLING_CURRENT_VERSION = 1;
+
+        public const int ProcessIoPriority = 33;
+        public const int ProcessPagePriority = 39;
+
+        public const uint IO_PRIORITY_NORMAL = 2;
+        public const uint MEMORY_PRIORITY_NORMAL = 5;
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern IntPtr OpenProcess(uint dwDesiredAccess, bool bInheritHandle, uint dwProcessId);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern bool CloseHandle(IntPtr hObject);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern uint GetPriorityClass(IntPtr hProcess);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern bool SetPriorityClass(IntPtr hProcess, uint dwPriorityClass);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern bool SetProcessInformation(
+            IntPtr hProcess,
+            int ProcessInformationClass,
+            ref PROCESS_POWER_THROTTLING_STATE ProcessInformation,
+            uint ProcessInformationSize);
+
+        [DllImport("ntdll.dll")]
+        public static extern int NtSetInformationProcess(
+            IntPtr ProcessHandle,
+            int ProcessInformationClass,
+            ref uint ProcessInformation,
+            uint ProcessInformationLength);
+
+        public static bool TryRestoreIfThrottled(uint pid)
+        {
+            IntPtr hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_INFORMATION, false, pid);
+            if (hProc == IntPtr.Zero)
+            {
+                return false;
+            }
+
+            try
+            {
+                uint prioClass = GetPriorityClass(hProc);
+                if (prioClass != BELOW_NORMAL_PRIORITY_CLASS && prioClass != IDLE_PRIORITY_CLASS)
+                {
+                    return false;
+                }
+
+                bool restoredAny = false;
+
+                if (SetPriorityClass(hProc, NORMAL_PRIORITY_CLASS))
+                {
+                    restoredAny = true;
+                }
+
+                PROCESS_POWER_THROTTLING_STATE throttle = new PROCESS_POWER_THROTTLING_STATE();
+                throttle.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+                throttle.ControlMask = 0;
+                throttle.StateMask = 0;
+                if (SetProcessInformation(
+                    hProc,
+                    ProcessPowerThrottling,
+                    ref throttle,
+                    (uint)Marshal.SizeOf(typeof(PROCESS_POWER_THROTTLING_STATE))))
+                {
+                    restoredAny = true;
+                }
+
+                uint ioPrio = IO_PRIORITY_NORMAL;
+                if (NtSetInformationProcess(hProc, ProcessIoPriority, ref ioPrio, (uint)sizeof(uint)) >= 0)
+                {
+                    restoredAny = true;
+                }
+
+                uint memPrio = MEMORY_PRIORITY_NORMAL;
+                if (NtSetInformationProcess(hProc, ProcessPagePriority, ref memPrio, (uint)sizeof(uint)) >= 0)
+                {
+                    restoredAny = true;
+                }
+
+                return restoredAny;
+            }
+            finally
+            {
+                CloseHandle(hProc);
+            }
+        }
+    }
+}
+'@
+    }
+}
+
+function Restore-UserProcessPriorities {
+    [CmdletBinding(SupportsShouldProcess = $true)]
+    param(
+        [string]$TargetBinDir
+    )
+
+    if (-not $PSCmdlet.ShouldProcess("Active user processes", "Restore Normal CPU/I/O/Memory priorities and SystemDefault EcoQoS")) {
+        return
+    }
+    if ($WhatIfPreference) {
+        return
+    }
+
+    $schedulerRan = $false
+    if (-not [string]::IsNullOrWhiteSpace($TargetBinDir)) {
+        $winSchedulerExe = Join-Path $TargetBinDir "win-scheduler.exe"
+        if (Test-Path -LiteralPath $winSchedulerExe) {
+            try {
+                $schedRes = Invoke-NativeCommand -FilePath $winSchedulerExe -Arguments @("restore-procs")
+                if ($schedRes.ExitCode -eq 0) {
+                    $schedulerRan = $true
+                }
+                else {
+                    Write-Warning "[PROCESSES] win-scheduler restore-procs returned exit $($schedRes.ExitCode): $($schedRes.Output)"
+                }
+            }
+            catch {
+                Write-Warning "[PROCESSES] win-scheduler restore-procs failed ($($_.Exception.Message)); falling back to PowerShell P/Invoke"
+            }
+        }
+    }
+
+    $fallbackRestored = 0
+    try {
+        Ensure-ProcessPriorityNativeType
+
+        $excludedNames = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+        foreach ($name in @(
+            "Idle",
+            "System",
+            "Registry",
+            "Secure System",
+            "Memory Compression",
+            "smss",
+            "csrss",
+            "wininit",
+            "services",
+            "lsass",
+            "lsaiso",
+            "winlogon",
+            "fontdrvhost",
+            "dwm",
+            "audiodg",
+            "svchost",
+            "spoolsv",
+            "WmiPrvSE",
+            "MsMpEng",
+            "NisSrv",
+            "SgrmBroker",
+            "SecurityHealthService",
+            "SecurityHealthSystray",
+            "SearchIndexer",
+            "SearchProtocolHost",
+            "SearchFilterHost",
+            "TiWorker",
+            "TrustedInstaller",
+            "CompatTelRunner",
+            "MoUsoCoreWorker",
+            "UsoClient",
+            "backgroundTaskHost",
+            "sihost",
+            "taskhostw",
+            "ctfmon",
+            "dllhost"
+        )) {
+            [void]$excludedNames.Add($name)
+        }
+
+        $currentPid = $PID
+        $procs = @([System.Diagnostics.Process]::GetProcesses())
+        foreach ($proc in $procs) {
+            try {
+                $procId = $proc.Id
+                if ($procId -le 4 -or $procId -eq $currentPid) { continue }
+                if ($proc.SessionId -le 0) { continue }
+                $procName = $proc.ProcessName
+                if ([string]::IsNullOrWhiteSpace($procName) -or $excludedNames.Contains($procName)) { continue }
+
+                if ([WinTurbo.NativeProcPrio]::TryRestoreIfThrottled([uint32]$procId)) {
+                    $fallbackRestored++
+                }
+            }
+            catch {
+                # Process may have exited or denied metadata access (e.g. PPL/system)
+            }
+            finally {
+                try { $proc.Dispose() } catch {}
+            }
+        }
+    }
+    catch {
+        Write-Warning "[PROCESSES] PowerShell P/Invoke fallback encountered an error ($($_.Exception.Message))"
+    }
+
+    $sourceLabel = if ($schedulerRan) { "win-scheduler + PowerShell fallback ($fallbackRestored additional)" } else { "PowerShell fallback ($fallbackRestored restored)" }
+    Write-Host "[PROCESSES] Restored active user process priorities ($sourceLabel)"
+}
+
 function Restore-WindowsServiceState {
     [CmdletBinding(SupportsShouldProcess = $true)]
     param(
@@ -565,6 +794,9 @@ foreach ($opt in $optionalCandidates) {
 # Stop startup pre-warmer if running, then any remaining win-bg.exe launchers after child daemons exit cleanly
 Stop-WinTurboProcessGracefully -ProcessName "win-startup-cache" -TimeoutMs 2000
 Stop-WinTurboProcessGracefully -ProcessName "win-bg" -TimeoutMs 2000
+
+# 5b. Restore active user process priorities after daemon shutdown (handles forced stop of windowless win-scheduler)
+Restore-UserProcessPriorities -TargetBinDir $effectiveBinDir
 
 $existingTask = Get-ScheduledTask -TaskName $effectiveTaskName -ErrorAction SilentlyContinue
 if ($null -ne $existingTask) {
